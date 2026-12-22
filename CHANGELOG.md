@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.1.0-alpha.4] - 2026-12-22
+
+Fourth alpha: one addition on top of `alpha.3`. No API break for existing
+callers. The API is still **not** stable — pin the exact version if you depend
+on it.
+
 ### Added
 
 - **`OpenAiCompatibleConfig::max_redirects` bounds the redirects a provider
@@ -134,7 +140,8 @@ All six feature combinations build with zero warnings, and `cargo clippy
 --all-features
 ```
 
-[Unreleased]: https://github.com/ToolzOfTheRaven/scoville/compare/v0.1.0-alpha.3...HEAD
+[Unreleased]: https://github.com/ToolzOfTheRaven/scoville/compare/v0.1.0-alpha.4...HEAD
+[0.1.0-alpha.4]: https://github.com/ToolzOfTheRaven/scoville/releases/tag/v0.1.0-alpha.4
 [0.1.0-alpha.3]: https://github.com/ToolzOfTheRaven/scoville/releases/tag/v0.1.0-alpha.3
 [0.1.0-alpha.2]: https://github.com/ToolzOfTheRaven/scoville/releases/tag/v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/ToolzOfTheRaven/scoville/releases/tag/v0.1.0-alpha.1
