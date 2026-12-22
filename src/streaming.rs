@@ -24,21 +24,31 @@ pub struct SseEvent {
 /// and arbitrary chunk boundaries.
 #[derive(Debug, Default)]
 pub struct SseDecoder {
-    buffer: String,
+    /// Raw bytes, not decoded text. See `push_bytes` for why.
+    buffer: Vec<u8>,
     event_name: Option<String>,
     data_lines: Vec<String>,
 }
 
 impl SseDecoder {
-    /// Feed a chunk of UTF-8 text and return all completed SSE events.
-    pub fn push(&mut self, chunk: &str) -> Vec<SseEvent> {
-        self.buffer.push_str(chunk);
+    /// Feed raw bytes and return all completed SSE events.
+    ///
+    /// Bytes, not `&str`, and that is the whole point. HTTP frame boundaries
+    /// fall wherever the TCP stack felt like stopping, so decoding each chunk
+    /// on its own turns one multi-byte character split across two chunks into
+    /// two U+FFFD — in the visible reply, the transcript and tool arguments.
+    /// Newlines are ASCII, so a character can never straddle a *line* boundary:
+    /// buffering bytes and decoding only complete lines keeps every character
+    /// whole regardless of where the frames were cut.
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
+        self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
 
-        while let Some(pos) = self.find_line_break() {
-            let (line, delimiter_len) = pos;
-            let line = self.buffer[..line].to_owned();
-            self.buffer.drain(..line.len() + delimiter_len);
+        while let Some((line_end, delimiter_len)) = self.find_line_break() {
+            // The bytes before a newline are either valid UTF-8 or genuinely
+            // truncated by the server — never a character split in half.
+            let line = String::from_utf8_lossy(&self.buffer[..line_end]).into_owned();
+            self.buffer.drain(..line_end + delimiter_len);
             if let Some(event) = self.process_line(&line) {
                 events.push(event);
             }
@@ -47,10 +57,20 @@ impl SseDecoder {
         events
     }
 
+    /// Feed a chunk of UTF-8 text and return all completed SSE events.
+    ///
+    /// Kept for callers that already hold text; [`SseDecoder::push_bytes`] is
+    /// the one a byte stream must use.
+    pub fn push(&mut self, chunk: &str) -> Vec<SseEvent> {
+        self.push_bytes(chunk.as_bytes())
+    }
+
     /// Flush any event left in the buffer when the stream closes.
     pub fn finish(mut self) -> Option<SseEvent> {
         if !self.buffer.is_empty() {
-            let line = self.buffer.trim_end_matches('\r').to_owned();
+            let line = String::from_utf8_lossy(&self.buffer)
+                .trim_end_matches('\r')
+                .to_owned();
             if let Some(event) = self.process_line(&line) {
                 return Some(event);
             }
@@ -58,13 +78,13 @@ impl SseDecoder {
         self.flush_event()
     }
 
+    /// Byte offset of the next line break, and how many bytes it occupies.
     fn find_line_break(&self) -> Option<(usize, usize)> {
-        let bytes = self.buffer.as_bytes();
-        for i in 0..bytes.len() {
-            if bytes[i] == b'\n' {
+        for (i, byte) in self.buffer.iter().enumerate() {
+            if *byte == b'\n' {
                 return Some((i, 1));
             }
-            if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            if *byte == b'\r' && i + 1 < self.buffer.len() && self.buffer[i + 1] == b'\n' {
                 return Some((i, 2));
             }
         }
@@ -112,8 +132,7 @@ where
         let mut byte_stream = Box::pin(stream);
         while let Some(chunk) = byte_stream.next().await {
             let chunk = chunk?;
-            let text = String::from_utf8_lossy(&chunk);
-            for event in decoder.push(&text) {
+            for event in decoder.push_bytes(&chunk) {
                 yield event;
             }
         }
@@ -153,5 +172,51 @@ mod tests {
             }]
         );
         assert!(decoder.finish().is_none());
+    }
+
+    /// A multi-byte character split across two byte chunks must survive whole.
+    ///
+    /// Decoding each chunk on its own used to replace both halves with U+FFFD.
+    /// The corruption reaches the visible reply, the transcript and tool
+    /// arguments, and only shows up with non-ASCII output — which is exactly
+    /// why it survived so long.
+    #[test]
+    fn a_multibyte_character_split_across_chunks_survives() {
+        // An SSE event only flushes on the terminating blank line.
+        let line = "data: {\"delta\":{\"content\":\"\u{2665} \u{4f60}\u{597d}\"}}\n\n";
+        let bytes = line.as_bytes();
+        // Cut inside the first byte of a multi-byte character, as a real HTTP
+        // frame boundary would.
+        let cut = bytes.iter().position(|b| *b == 0xe2).expect("multibyte");
+        let mut decoder = SseDecoder::default();
+
+        let mut events = decoder.push_bytes(&bytes[..cut + 1]);
+        let mut more = decoder.push_bytes(&bytes[cut + 1..cut + 2]);
+        events.append(&mut more);
+        let mut last = decoder.push_bytes(&bytes[cut + 2..]);
+        events.append(&mut last);
+
+        assert_eq!(
+            events,
+            vec![SseEvent {
+                event: None,
+                data: "{\"delta\":{\"content\":\"\u{2665} \u{4f60}\u{597d}\"}}".into(),
+            }],
+            "the split stays whole"
+        );
+    }
+
+    /// Byte-by-byte delivery: the worst case for chunk-boundary corruption.
+    #[test]
+    fn a_one_byte_at_a_time_stream_stays_whole() {
+        let payload = "data: \u{4e2d}\u{6587} emoji end\n\n";
+        let mut decoder = SseDecoder::default();
+        let mut events = Vec::new();
+        for byte in payload.bytes() {
+            let mut got = decoder.push_bytes(&[byte]);
+            events.append(&mut got);
+        }
+        assert_eq!(events.len(), 1, "one event for one line");
+        assert_eq!(events[0].data, "\u{4e2d}\u{6587} emoji end");
     }
 }

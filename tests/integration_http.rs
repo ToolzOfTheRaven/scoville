@@ -380,3 +380,55 @@ async fn openai_compatible_auth_reports_hint() {
     let json = serde_json::to_string(&action).expect("json");
     assert!(json.contains("No auth required"));
 }
+
+/// A 500 whose body is not JSON must still name its status.
+///
+/// `list_models` used to parse the body as JSON *before* checking the status, so
+/// a proxy's HTML page or a plain-text llama.cpp error surfaced as an opaque
+/// parse error and the status code was thrown away — the exact case where the
+/// status *is* the diagnosis.
+#[tokio::test]
+async fn a_non_json_error_body_keeps_its_status() {
+    let html = "<html><head><title>502 Bad Gateway</title></head><body>nginx</body></html>";
+    let (base_url, _handle) = spawn_raw_server(502, "text/html", html.to_string()).await;
+    let provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(
+        "local",
+        "Local",
+        format!("{base_url}/v1"),
+    ))
+    .expect("provider");
+
+    let error = provider.list_models().await.expect_err("a 502 is an error");
+    let text = error.to_string();
+    assert!(text.contains("502"), "the status is named: {text}");
+    assert!(text.contains("nginx"), "the body is kept: {text}");
+}
+
+/// An error body is read under a cap, not pulled into memory whole.
+///
+/// Some servers answer a 5xx with a multi-megabyte HTML page or a full stack
+/// trace; the message is for a human, so the rest is dropped.
+#[tokio::test]
+async fn an_oversized_error_body_is_capped() {
+    let (base_url, _handle) = spawn_raw_server(500, "text/plain", "x".repeat(512 * 1024)).await;
+    let provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(
+        "local",
+        "Local",
+        format!("{base_url}/v1"),
+    ))
+    .expect("provider");
+
+    let error = provider.list_models().await.expect_err("a 500 is an error");
+    let text = error.to_string();
+    assert!(text.contains("500"), "the status is named: {text}");
+    assert!(
+        text.contains("[truncated]"),
+        "a capped body is marked: {} chars",
+        text.chars().count()
+    );
+    assert!(
+        text.len() < 80 * 1024,
+        "the message stays near the cap, got {} chars",
+        text.len()
+    );
+}

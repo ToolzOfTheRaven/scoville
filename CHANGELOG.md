@@ -7,6 +7,48 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.1.0-alpha.3] - 2026-12-22
+
+Third alpha: correctness fixes for streaming and error handling on top of
+`alpha.2`. No API break for existing callers. The API is still **not** stable —
+pin the exact version if you depend on it.
+
+### Fixed
+
+- **Multi-byte characters split across SSE chunks are no longer corrupted.**
+  `SseDecoder` buffered `String` and every HTTP chunk was decoded on its own, so
+  a character straddling a chunk boundary became two `U+FFFD` — in the visible
+  reply, the transcript and tool arguments alike. The decoder now buffers raw
+  bytes (`SseDecoder::push_bytes`) and decodes only complete lines; newlines are
+  ASCII, so a character can never straddle a *line* boundary. `push(&str)` is
+  kept and forwards to it, so existing callers are unaffected. Covered by tests
+  that split inside a character and by a byte-at-a-time delivery test.
+- **Non-JSON error bodies keep their HTTP status.** `list_models`, the buffered
+  chat call and the streaming path parsed the response body as JSON *before*
+  checking the status, so a proxy's HTML page or a plain-text llama.cpp error
+  surfaced as an opaque parse error and the status code was thrown away — the
+  exact case where the status *is* the diagnosis. All non-success paths now go
+  through `error_from_response`, which checks the status first and keeps the body
+  whether it is JSON, HTML or plain text.
+- **No connect timeout.** An unreachable host hung on TCP SYN for the OS default
+  of minutes, with only the caller's own deadline to notice. The OpenAI-compatible
+  client now bounds the connect phase at 10s.
+
+### Added
+
+- **Error bodies are read under a 64 KiB cap** (`MAX_ERROR_BODY_BYTES`), using
+  `Response::chunk` so the cap holds in every feature combination rather than only
+  the ones that enable `stream`. Oversized bodies are truncated on a character
+  boundary and marked `[truncated]`, leaving room for the marker. A truncated
+  body is no longer valid JSON and falls through to the raw text path, which is
+  the intended behaviour.
+
+### Verified
+
+`cargo fmt --check` clean, `cargo clippy --all-features --all-targets` clean,
+`cargo test --all-features` passing (59 unit + 3 + 8 + 4 + 7 + 2 integration and
+doc tests).
+
 ## [0.1.0-alpha.2] - 2026-12-22
 
 Second alpha. Adds reasoning / chain-of-thought streaming on top of `alpha.1`.
@@ -79,6 +121,7 @@ All six feature combinations build with zero warnings, and `cargo clippy
 --all-features
 ```
 
-[Unreleased]: https://github.com/ToolzOfTheRaven/scoville/compare/v0.1.0-alpha.2...HEAD
+[Unreleased]: https://github.com/ToolzOfTheRaven/scoville/compare/v0.1.0-alpha.3...HEAD
+[0.1.0-alpha.3]: https://github.com/ToolzOfTheRaven/scoville/releases/tag/v0.1.0-alpha.3
 [0.1.0-alpha.2]: https://github.com/ToolzOfTheRaven/scoville/releases/tag/v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/ToolzOfTheRaven/scoville/releases/tag/v0.1.0-alpha.1

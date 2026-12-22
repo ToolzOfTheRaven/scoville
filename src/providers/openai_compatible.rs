@@ -115,6 +115,10 @@ impl OpenAiCompatibleProvider {
     pub fn new(config: OpenAiCompatibleConfig) -> Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent("scoville/0.1")
+            // Bound the connect phase. Without it an unreachable host hangs on
+            // TCP SYN for the OS default (minutes), and the caller's own
+            // deadline is the only thing that would ever notice.
+            .connect_timeout(std::time::Duration::from_secs(10))
             .build()?;
         Ok(Self { config, http })
     }
@@ -244,10 +248,8 @@ impl OpenAiCompatibleProvider {
             .json(&body)
             .send()
             .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let raw: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
-            return Err(openai_error(&self.config.id, status.as_u16(), &raw));
+        if !resp.status().is_success() {
+            return Err(error_from_response(&self.config.id, resp).await);
         }
 
         let provider = self.config.id.clone();
@@ -473,15 +475,10 @@ impl InferenceProvider for OpenAiCompatibleProvider {
         }
         let url = self.endpoint("/v1/models")?;
         let resp = self.http.get(url).headers(self.headers()?).send().await?;
-        let status = resp.status();
-        let body: serde_json::Value = resp.json().await?;
-        if !status.is_success() {
-            return Err(Error::provider(
-                &self.config.id,
-                status.as_u16(),
-                body.to_string(),
-            ));
+        if !resp.status().is_success() {
+            return Err(error_from_response(&self.config.id, resp).await);
         }
+        let body: serde_json::Value = resp.json().await?;
         let models = body
             .get("data")
             .and_then(|v| v.as_array())
@@ -517,11 +514,10 @@ impl InferenceProvider for OpenAiCompatibleProvider {
             .json(&body)
             .send()
             .await?;
-        let status = resp.status();
-        let raw: serde_json::Value = resp.json().await?;
-        if !status.is_success() {
-            return Err(openai_error(&self.config.id, status.as_u16(), &raw));
+        if !resp.status().is_success() {
+            return Err(error_from_response(&self.config.id, resp).await);
         }
+        let raw: serde_json::Value = resp.json().await?;
 
         parse_openai_chat_response(&self.config.id, raw)
     }
@@ -617,6 +613,73 @@ fn tool_choice_to_openai(tc: &crate::types::ToolChoice) -> serde_json::Value {
             serde_json::json!({"type":"function","function":{"name": name}})
         }
     }
+}
+
+/// Cap on an error body pulled into memory.
+///
+/// Some servers answer a 4xx/5xx with a multi-megabyte HTML page or a full
+/// stack trace. The message is for a human, so anything past this is truncated
+/// rather than pulled into the error.
+pub const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Read a response body, stopping at [`MAX_ERROR_BODY_BYTES`].
+///
+/// Uses `Response::chunk`, which is available with or without reqwest's `stream`
+/// feature, so the cap holds in every feature combination rather than only the
+/// ones that happen to enable streaming.
+async fn read_body_capped(mut resp: reqwest::Response) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        out.extend_from_slice(&chunk);
+        if out.len() >= MAX_ERROR_BODY_BYTES {
+            out.truncate(MAX_ERROR_BODY_BYTES);
+            break;
+        }
+    }
+    out
+}
+
+/// Cut a string on a character boundary so truncation cannot panic.
+fn truncate_at_char_boundary(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{} \u{2026} [truncated]", &text[..end])
+}
+
+/// Turn a non-success response into an error, reading its body under a cap.
+///
+/// The status is always carried and the body is always readable: a proxy's HTML
+/// page, a plain-text llama.cpp error and an OpenAI-shaped JSON error all
+/// produce a message a human can act on. Checking the status *first* is the
+/// point — parsing the body before it turns a 502 into an opaque JSON error and
+/// throws the status away.
+async fn error_from_response(provider: &str, resp: reqwest::Response) -> Error {
+    let status = resp.status();
+    let bytes = read_body_capped(resp).await;
+    let capped = bytes.len() >= MAX_ERROR_BODY_BYTES;
+    let text = String::from_utf8_lossy(&bytes).trim().to_owned();
+
+    // A truncated body is no longer valid JSON, so it falls through to the raw
+    // text below, which is exactly what we want.
+    if !capped && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+        return openai_error(provider, status.as_u16(), &value);
+    }
+    let message = if text.is_empty() {
+        "empty error body".to_owned()
+    } else if capped {
+        // Leave room for the marker: the read stops exactly at the cap, so
+        // trimming "to the cap" would cut nothing and silently drop the marker
+        // that tells the reader the message is incomplete.
+        truncate_at_char_boundary(&text, MAX_ERROR_BODY_BYTES.saturating_sub(16))
+    } else {
+        text
+    };
+    Error::provider(provider, status.as_u16(), message)
 }
 
 fn openai_error(provider: &str, status: u16, raw: &serde_json::Value) -> Error {

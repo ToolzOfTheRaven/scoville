@@ -244,6 +244,24 @@ feature-gated item must declare the features it needs. Verify with the §3 matri
 all. A bare `cargo build --no-default-features` will *not* catch this, because
 it does not build examples or tests.
 
+### Resolved in 0.1.0-alpha.3 (do not reintroduce)
+
+- **`SseDecoder` buffers `Vec<u8>`, not `String`.** HTTP chunk boundaries fall
+  wherever the TCP stack stopped, so decoding each chunk on its own turns one
+  multi-byte character split across two chunks into two `U+FFFD` — in the visible
+  reply, the transcript and tool arguments. Newlines are ASCII, so a character can
+  never straddle a *line* boundary: buffer bytes, decode only complete lines.
+  `push(&str)` still exists and forwards to `push_bytes`, so do not remove it, but
+  a byte stream must call `push_bytes`. `sse_events` feeds raw bytes.
+- **Check the status *before* parsing the body.** Parsing first turns a 502 HTML
+  page into an opaque JSON parse error and throws away the status — the exact case
+  where the status is the diagnosis. All non-success paths go through
+  `error_from_response`, which reads the body under `MAX_ERROR_BODY_BYTES` (64 KiB)
+  using `Response::chunk`, so the cap holds even without reqwest's `stream` feature.
+- **Feature-gated tests are invisible to a default `cargo test`.** The decoder
+  lives behind `streaming`, so a green default run says nothing about it. Run
+  `cargo test --all-features` before believing a streaming change is verified.
+
 ---
 
 ## 8. Do not
@@ -259,6 +277,8 @@ it does not build examples or tests.
   covered by unit tests.
 - Do not rename provider `id()`s or public type names without calling it a
   breaking change.
+- Do not decode SSE per HTTP chunk. The decoder owns a byte buffer for a reason
+  (§7, alpha.3); per-chunk `String::from_utf8_lossy` corrupts split characters.
 - Do not leave the feature matrix red.
 
 ---
