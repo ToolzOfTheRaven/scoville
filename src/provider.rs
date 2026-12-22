@@ -1,0 +1,170 @@
+use crate::{
+    error::Result,
+    types::{ChatRequest, ChatResponse, ModelInfo},
+};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Static information about a provider. Useful for harness UIs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderInfo {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    /// Whether this provider usually needs user auth/login.
+    pub requires_auth: bool,
+    /// Human-facing auth hint (env var, device code, API key, etc.).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_hint: Option<String>,
+    /// Base URL if applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+/// The main provider abstraction.
+///
+/// Implement this trait to plug a new inference backend into the unified API.
+#[async_trait]
+pub trait InferenceProvider: Send + Sync {
+    /// Stable provider id (e.g. "anthropic", "openrouter", "llamacpp").
+    fn id(&self) -> &str;
+
+    /// Human-readable name.
+    fn display_name(&self) -> &str {
+        self.id()
+    }
+
+    /// Provider metadata for UIs/harnesses.
+    fn info(&self) -> ProviderInfo {
+        ProviderInfo {
+            id: self.id().to_owned(),
+            display_name: self.display_name().to_owned(),
+            capabilities: Vec::new(),
+            requires_auth: false,
+            auth_hint: None,
+            base_url: None,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    /// List models known/available for this provider.
+    ///
+    /// Providers that cannot enumerate models should return an empty list or a
+    /// single configured default model.
+    async fn list_models(&self) -> Result<Vec<ModelInfo>>;
+
+    /// Perform a non-streaming chat completion.
+    async fn chat(&self, request: ChatRequest) -> Result<ChatResponse>;
+
+    /// Optional streaming chat completion.
+    ///
+    /// The default implementation reports that streaming is unsupported.
+    #[cfg(feature = "streaming")]
+    async fn chat_stream(
+        &self,
+        _request: ChatRequest,
+    ) -> Result<
+        std::pin::Pin<
+            Box<dyn futures_core::Stream<Item = Result<crate::types::StreamEvent>> + Send>,
+        >,
+    > {
+        Err(crate::error::Error::Unsupported(format!(
+            "provider '{}' does not support streaming",
+            self.id()
+        )))
+    }
+}
+
+/// A provider that can report login/auth status and optionally help a harness
+/// perform login.
+///
+/// The exact login flow is provider-specific (API key, OAuth device code, CLI
+/// token). This trait gives harnesses a common place to query status and obtain
+/// actionable instructions.
+#[async_trait]
+pub trait AuthProvider: Send + Sync {
+    async fn auth_status(&self) -> Result<AuthStatus>;
+
+    /// Start or describe a login flow.
+    ///
+    /// For API-key providers this typically returns an instruction to set an env var.
+    /// For device-code/OAuth providers it may return a URL + code.
+    async fn login(&self, _options: LoginOptions) -> Result<LoginAction>;
+
+    /// Logout / clear local credentials if the provider stores them.
+    async fn logout(&self) -> Result<()> {
+        Err(crate::error::Error::Unsupported(
+            "logout not supported by this provider".to_owned(),
+        ))
+    }
+}
+
+/// Authentication status.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuthStatus {
+    pub provider: String,
+    pub state: AuthState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub details: BTreeMap<String, serde_json::Value>,
+}
+
+impl AuthStatus {
+    pub fn unknown(provider: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+            state: AuthState::Unknown,
+            user: None,
+            message: None,
+            details: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthState {
+    LoggedOut,
+    LoggedIn,
+    Expired,
+    Unknown,
+    NotRequired,
+}
+
+/// Options passed to a login flow.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LoginOptions {
+    /// If true, providers may open a browser or print a device-code URL.
+    pub interactive: bool,
+    /// Provider-specific options.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// An action/instruction a harness can present to the user.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LoginAction {
+    /// No login needed.
+    None { message: String },
+    /// Show an instruction (e.g. set env var).
+    Instruction { message: String },
+    /// Device-code / browser login.
+    DeviceCode {
+        message: String,
+        verification_url: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        user_code: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        details: BTreeMap<String, serde_json::Value>,
+    },
+    /// Provider opened/handled auth externally.
+    External { message: String },
+}

@@ -1,0 +1,261 @@
+use crate::{
+    error::{Error, Result},
+    provider::{
+        AuthProvider, AuthStatus, InferenceProvider, LoginAction, LoginOptions, ProviderInfo,
+    },
+    types::{ChatRequest, ChatResponse, ModelInfo},
+};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// A registry/client that holds multiple inference providers.
+///
+/// This is the main "easy to plug into a harness" entry point.
+#[derive(Default)]
+pub struct Client {
+    providers: BTreeMap<String, Arc<dyn InferenceProvider>>,
+    auth: BTreeMap<String, Arc<dyn AuthProvider>>,
+    default_provider: Option<String>,
+}
+
+impl Client {
+    /// Create an empty client.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a client preloaded with common providers from environment/config.
+    ///
+    /// - `anthropic`: uses `ANTHROPIC_API_KEY` when present
+    /// - `openrouter`: uses `OPENROUTER_API_KEY` when present
+    /// - `copilot`: external/CLI-hint mode by default
+    #[cfg(feature = "native-providers")]
+    pub fn from_env() -> Result<Self> {
+        let mut client = Self::new();
+        // Anthropic
+        if std::env::var("ANTHROPIC_API_KEY").is_ok() {
+            let p = crate::providers::AnthropicProvider::from_env()?;
+            client.register_auth_provider(p);
+        }
+        // OpenRouter
+        if std::env::var("OPENROUTER_API_KEY").is_ok() {
+            let p = crate::providers::OpenRouterProvider::from_env()?;
+            client.register_auth_provider(p);
+        }
+        // Copilot is always useful to expose (it can report status/hints).
+        let copilot = crate::providers::CopilotProvider::from_env()?;
+        client.register_auth_provider(copilot);
+        Ok(client)
+    }
+
+    /// Register an inference provider.
+    pub fn register_provider<P>(&mut self, provider: P) -> &mut Self
+    where
+        P: InferenceProvider + 'static,
+    {
+        let id = provider.id().to_owned();
+        if self.default_provider.is_none() {
+            self.default_provider = Some(id.clone());
+        }
+        self.providers.insert(id, Arc::new(provider));
+        self
+    }
+
+    /// Register a provider that also implements [`AuthProvider`].
+    pub fn register_auth_provider<P>(&mut self, provider: P) -> &mut Self
+    where
+        P: InferenceProvider + AuthProvider + 'static,
+    {
+        let id = provider.id().to_owned();
+        if self.default_provider.is_none() {
+            self.default_provider = Some(id.clone());
+        }
+        let arc = Arc::new(provider);
+        self.providers
+            .insert(id.clone(), arc.clone() as Arc<dyn InferenceProvider>);
+        self.auth.insert(id, arc as Arc<dyn AuthProvider>);
+        self
+    }
+
+    /// Set the default provider id.
+    pub fn set_default_provider(&mut self, id: impl Into<String>) -> Result<&mut Self> {
+        let id = id.into();
+        if !self.providers.contains_key(&id) {
+            return Err(Error::ProviderNotFound(id));
+        }
+        self.default_provider = Some(id);
+        Ok(self)
+    }
+
+    /// Get the default provider id.
+    pub fn default_provider(&self) -> Option<&str> {
+        self.default_provider.as_deref()
+    }
+
+    /// List registered provider ids.
+    pub fn provider_ids(&self) -> Vec<String> {
+        self.providers.keys().cloned().collect()
+    }
+
+    /// Get a provider by id.
+    pub fn provider(&self, id: &str) -> Result<Arc<dyn InferenceProvider>> {
+        self.providers
+            .get(id)
+            .cloned()
+            .ok_or_else(|| Error::ProviderNotFound(id.to_owned()))
+    }
+
+    /// Get a provider by id or the default provider.
+    pub fn provider_or_default(&self, id: Option<&str>) -> Result<Arc<dyn InferenceProvider>> {
+        let id = id
+            .map(|s| s.to_owned())
+            .or_else(|| self.default_provider.clone())
+            .ok_or_else(|| Error::Config("no provider registered".to_owned()))?;
+        self.provider(&id)
+    }
+
+    /// Provider metadata for UIs.
+    pub fn provider_infos(&self) -> Vec<ProviderInfo> {
+        self.providers.values().map(|p| p.info()).collect()
+    }
+
+    /// List models for a provider (or default).
+    pub async fn list_models(&self, provider: Option<&str>) -> Result<Vec<ModelInfo>> {
+        self.provider_or_default(provider)?.list_models().await
+    }
+
+    /// List models from all providers. Errors are returned per-provider.
+    pub async fn list_all_models(&self) -> Vec<(String, Result<Vec<ModelInfo>>)> {
+        let mut out = Vec::new();
+        for (id, provider) in &self.providers {
+            out.push((id.clone(), provider.list_models().await));
+        }
+        out
+    }
+
+    /// Send a chat request to a provider (or default).
+    pub async fn chat(&self, provider: Option<&str>, request: ChatRequest) -> Result<ChatResponse> {
+        self.provider_or_default(provider)?.chat(request).await
+    }
+
+    /// Query auth status for a provider that supports it.
+    pub async fn auth_status(&self, provider: &str) -> Result<AuthStatus> {
+        let auth = self.auth.get(provider).cloned().ok_or_else(|| {
+            Error::Unsupported(format!("provider '{provider}' does not expose auth status"))
+        })?;
+        auth.auth_status().await
+    }
+
+    /// Get login action/instructions for a provider that supports it.
+    pub async fn login(&self, provider: &str, options: LoginOptions) -> Result<LoginAction> {
+        let auth = self.auth.get(provider).cloned().ok_or_else(|| {
+            Error::Unsupported(format!("provider '{provider}' does not expose login flow"))
+        })?;
+        auth.login(options).await
+    }
+
+    /// Logout from a provider that supports it.
+    pub async fn logout(&self, provider: &str) -> Result<()> {
+        let auth = self.auth.get(provider).cloned().ok_or_else(|| {
+            Error::Unsupported(format!("provider '{provider}' does not expose logout"))
+        })?;
+        auth.logout().await
+    }
+
+    /// Convenience: return a compact "harness info" snapshot.
+    pub async fn harness_snapshot(&self) -> HarnessSnapshot {
+        let mut models = BTreeMap::new();
+        for (id, provider) in &self.providers {
+            models.insert(
+                id.clone(),
+                provider.list_models().await.map_err(|e| e.to_string()),
+            );
+        }
+        let mut auth = BTreeMap::new();
+        for (id, provider) in &self.auth {
+            auth.insert(
+                id.clone(),
+                provider.auth_status().await.map_err(|e| e.to_string()),
+            );
+        }
+        HarnessSnapshot {
+            default_provider: self.default_provider.clone(),
+            providers: self.provider_infos(),
+            models,
+            auth,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ChatRequest, ChatResponse, FinishReason, Message, ModelInfo, Usage};
+    use async_trait::async_trait;
+
+    struct Dummy;
+
+    #[async_trait]
+    impl InferenceProvider for Dummy {
+        fn id(&self) -> &str {
+            "dummy"
+        }
+        async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+            Ok(vec![ModelInfo {
+                id: "dummy-model".into(),
+                display_name: None,
+                context_window: None,
+                capabilities: vec![],
+                owned_by: None,
+                raw: None,
+            }])
+        }
+        async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
+            let text = request
+                .messages
+                .last()
+                .map(|m| m.content.text())
+                .unwrap_or_default();
+            Ok(ChatResponse {
+                provider: "dummy".into(),
+                model: request.model.unwrap_or_else(|| "dummy-model".into()),
+                message: Message::assistant(format!("echo: {text}")),
+                finish_reason: Some(FinishReason::Stop),
+                usage: Usage::default(),
+                raw: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn register_and_chat() {
+        let mut client = Client::new();
+        client.register_provider(Dummy);
+        let resp = client
+            .chat(None, ChatRequest::new(vec![Message::user("hi")]))
+            .await
+            .unwrap();
+        assert_eq!(resp.text(), "echo: hi");
+        assert_eq!(client.default_provider(), Some("dummy"));
+    }
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("providers", &self.provider_ids())
+            .field("default_provider", &self.default_provider)
+            .finish()
+    }
+}
+
+/// A convenient snapshot for embedding into an existing harness.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HarnessSnapshot {
+    pub default_provider: Option<String>,
+    pub providers: Vec<ProviderInfo>,
+    /// provider id -> models or error string
+    pub models: BTreeMap<String, std::result::Result<Vec<ModelInfo>, String>>,
+    /// provider id -> auth status or error string
+    pub auth: BTreeMap<String, std::result::Result<AuthStatus, String>>,
+}
