@@ -9,6 +9,11 @@ repository = "https://github.com/ToolzOfTheRaven/scoville"
 keywords = ["ai", "llm", "inference", "anthropic", "openrouter"]
 categories = ["api-bindings", "asynchronous"]
 
+# docs.rs builds with every feature enabled, so the published API docs show the
+# whole surface (streaming, local, copilot) instead of only the default set.
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 default = ["native-providers"]
 # Built-in providers implemented via reqwest (OpenAI-compatible, Anthropic, OpenRouter, Copilot).

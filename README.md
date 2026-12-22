@@ -85,8 +85,13 @@ All features below are implemented; the second column indicates whether a featur
 
 ```toml
 [dependencies]
-scoville = { version = "0.1", features = ["full"] }
+scoville = { version = "0.1.0-alpha.1", features = ["full"] }
 ```
+
+> **Alpha note:** `0.1.0-alpha.1` is a pre-release. Cargo never resolves pre-release
+> versions implicitly, so `scoville = "0.1"` will **not** match it — you have to name
+> the exact version as above (or pass `--precise` to `cargo add`). Once `0.1.0` lands,
+> plain `"0.1"` works again.
 
 ## Quick Start
 
