@@ -497,6 +497,67 @@ Scoville currently focuses on a clean, practical core:
 
 Contributions and adapters for additional providers/SDKs are welcome.
 
+## Disclaimer
+
+### Experimental, independent, and at your own risk
+
+Scoville is an **experimental**, **independent** project. It is not an official
+product of, and is not affiliated with, endorsed by, or certified by any company
+mentioned anywhere in this repository or its documentation — including
+Anthropic, OpenAI, GitHub, OpenRouter, Meta, and Mistral. All product and brand
+names are the property of their respective owners and appear for identification
+purposes only.
+
+Scoville is provided **"as is", without warranty of any kind, express or
+implied** — see the [LICENSE](LICENSE) file for the full MIT terms.
+
+- **No guarantees.** I make no guarantee that anything in this library works,
+  works correctly, works reliably, or works at all. Features may be incomplete,
+  change without notice, or be removed entirely. The API may break between any
+  two versions, including patch releases.
+- **No liability.** I am not liable for any damages, losses, or claims arising
+  from, or resulting from, the use of this library — including direct, indirect,
+  incidental, special, consequential, or punitive damages, loss of data, loss of
+  profits, provider charges, or business interruption — whether in an action of
+  contract, tort, or otherwise.
+- **Use at your own risk.** You use Scoville entirely at your own risk, and you
+  assume the whole of any resulting cost, damage, or loss.
+
+Scoville is a client library. It forwards requests to third-party AI providers
+and local inference servers, and it returns whatever those services return.
+
+- **Model output is not guaranteed to be accurate, safe, or appropriate.**
+  Language models hallucinate, misquote, and produce confidently wrong answers.
+  Verify anything important against a primary source.
+- **Not professional advice.** Output from Scoville is not medical, legal,
+  financial, security, or any other professional advice, and must not be used
+  as a substitute for a qualified professional.
+- **You own your compliance.** You are responsible for the terms of service, use
+  policies, rate limits, and data-handling rules of every provider you connect
+  to, and for the laws and regulations that apply where you use this software.
+- **Credentials are yours to protect.** Scoville reads API keys from the
+  environment and credentials from local CLI config files. Do not commit them,
+  log them, or forward them to untrusted endpoints.
+- **Local backends are unverified by default.** Profiles for llama.cpp, Strata,
+  Ollama, LM Studio, and vLLM probe services you run yourself. Health checks and
+  discovery confirm reachability, not correctness, safety, or trustworthiness of
+  a model or its weights.
+- **Costs are yours.** Requests you send may be billed by the provider. Review
+  your own quotas and spending limits.
+
+Do not use Scoville in high-risk contexts — including medical diagnosis,
+legal determinations, financial or employment decisions, critical
+infrastructure, or any situation where a failure could cause harm — without
+independent human review and appropriate safeguards.
+
 ## License
 
-MIT
+Licensed under the MIT License. See [LICENSE](LICENSE) for details.
+
+```text
+Copyright (c) 2026 0xRavenBlack
+```
+
+Unless required by applicable law or agreed to in writing, software distributed
+under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+CONDITIONS OF ANY KIND.
