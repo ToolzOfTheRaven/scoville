@@ -1,6 +1,6 @@
 [package]
 name = "scoville"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 edition = "2024"
 description = "Scoville: one spicy common API for AI inference providers (Anthropic, OpenRouter, Copilot, llama.cpp, Strata, and OpenAI-compatible local servers)."
 license = "MIT"
@@ -42,7 +42,10 @@ futures-util = { version = "0.3", optional = true }
 async-stream = { version = "0.3", optional = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+# `net` for the hand-rolled TCP test servers. Declared rather than inherited
+# from reqwest, so `--no-default-features` builds do not depend on a transitive
+# feature happening to be on.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util"] }
 
 [[example]]
 name = "basic"
@@ -53,6 +56,11 @@ required-features = ["native-providers"]
 name = "features"
 path = "examples/features.rs"
 required-features = ["full"]
+
+[[test]]
+name = "integration_http"
+path = "tests/integration_http.rs"
+required-features = ["native-providers"]
 
 [[test]]
 name = "integration_streaming"
@@ -67,4 +75,4 @@ required-features = ["local"]
 [[test]]
 name = "integration_copilot"
 path = "tests/integration_copilot.rs"
-required-features = ["copilot"]
+required-features = ["copilot", "native-providers"]

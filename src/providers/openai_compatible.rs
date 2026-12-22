@@ -4,7 +4,10 @@ use crate::{
         AuthProvider, AuthState, AuthStatus, InferenceProvider, LoginAction, LoginOptions,
         ProviderInfo,
     },
-    types::{ChatRequest, ChatResponse, FinishReason, Message, ModelInfo, Role, Usage},
+    types::{
+        ChatRequest, ChatResponse, Content, ContentPart, FinishReason, Message, ModelInfo, Role,
+        Usage,
+    },
 };
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -206,6 +209,13 @@ impl OpenAiCompatibleProvider {
         if let Some(tc) = &request.tool_choice {
             body["tool_choice"] = tool_choice_to_openai(tc);
         }
+        // Reasoning effort: the knob OpenAI-compatible reasoning servers read.
+        // A budget-only request has no portable equivalent here, so it is left
+        // out rather than mistranslated into an effort level — servers that take
+        // a budget want it through `extra`.
+        if let Some(effort) = request.reasoning.as_ref().and_then(|r| r.effort) {
+            body["reasoning_effort"] = serde_json::json!(effort.as_str());
+        }
         // Passthrough extras (provider-specific).
         if let Some(obj) = body.as_object_mut() {
             for (k, v) in &request.extra {
@@ -248,6 +258,7 @@ impl OpenAiCompatibleProvider {
             use futures_util::StreamExt;
             let mut events = Box::pin(events);
             let mut text = String::new();
+            let mut reasoning_text = String::new();
             let mut tool_calls: Vec<crate::types::ToolCall> = Vec::new();
             let mut usage = Usage::default();
             let mut finish_reason = None;
@@ -293,6 +304,14 @@ impl OpenAiCompatibleProvider {
                     .and_then(|a| a.first())
                 {
                     if let Some(delta) = choice.get("delta") {
+                        if let Some(reasoning) = reasoning_field(delta)
+                            && !reasoning.is_empty()
+                        {
+                            reasoning_text.push_str(reasoning);
+                            yield crate::types::StreamEvent::ReasoningDelta {
+                                delta: reasoning.to_owned(),
+                            };
+                        }
                         if let Some(content) = delta.get("content").and_then(|v| v.as_str())
                             && !content.is_empty() {
                                 text.push_str(content);
@@ -354,6 +373,9 @@ impl OpenAiCompatibleProvider {
 
             let mut message = Message::assistant(text);
             message.tool_calls = tool_calls;
+            if !reasoning_text.is_empty() {
+                message.reasoning = Some(reasoning_text);
+            }
             yield crate::types::StreamEvent::Done {
                 response: ChatResponse {
                     provider: provider.clone(),
@@ -520,7 +542,7 @@ fn message_to_openai(msg: &Message) -> serde_json::Value {
             Role::Assistant => "assistant",
             Role::Tool => "tool",
         },
-        "content": msg.content.text(),
+        "content": content_to_openai(&msg.content),
     });
     if let Some(name) = &msg.name {
         o["name"] = serde_json::json!(name);
@@ -543,6 +565,47 @@ fn message_to_openai(msg: &Message) -> serde_json::Value {
         );
     }
     o
+}
+
+/// Convert unified content to the OpenAI wire shape.
+///
+/// `Content::Text` stays a plain string — the shape every OpenAI-compatible
+/// server accepts. `Content::Parts` becomes an array of typed parts, so an
+/// image survives the round trip instead of being flattened into its URL text
+/// (which the model then reads as prose rather than seeing as a picture).
+fn content_to_openai(content: &Content) -> serde_json::Value {
+    match content {
+        Content::Text(text) => serde_json::json!(text),
+        Content::Parts(parts) => {
+            let mut out: Vec<serde_json::Value> = Vec::new();
+            for part in parts {
+                match part {
+                    ContentPart::Text { text } => {
+                        out.push(serde_json::json!({"type": "text", "text": text}));
+                    }
+                    ContentPart::ImageUrl { url } => out.push(serde_json::json!({
+                        "type": "image_url",
+                        "image_url": { "url": url },
+                    })),
+                    // No OpenAI-native slot for structured content: send it as
+                    // text so the payload is degraded, not dropped.
+                    ContentPart::Json { value } => {
+                        out.push(serde_json::json!({"type": "text", "text": value.to_string()}));
+                    }
+                }
+            }
+            serde_json::Value::Array(out)
+        }
+    }
+}
+
+/// Reasoning/thinking text from a delta or message object, across the field
+/// names OpenAI-compatible servers actually use.
+fn reasoning_field(value: &serde_json::Value) -> Option<&str> {
+    ["reasoning_content", "reasoning", "thinking"]
+        .iter()
+        .filter_map(|key| value.get(*key))
+        .find_map(|v| v.as_str())
 }
 
 fn tool_choice_to_openai(tc: &crate::types::ToolChoice) -> serde_json::Value {
@@ -620,6 +683,9 @@ fn parse_openai_chat_response(provider: &str, raw: serde_json::Value) -> Result<
         .unwrap_or("")
         .to_owned();
     let mut message = Message::assistant(content);
+    if let Some(reasoning) = reasoning_field(&message_val).filter(|s| !s.is_empty()) {
+        message.reasoning = Some(reasoning.to_owned());
+    }
     if let Some(tool_calls) = message_val.get("tool_calls").and_then(|v| v.as_array()) {
         for tc in tool_calls {
             let id = tc
@@ -664,4 +730,161 @@ fn parse_openai_chat_response(provider: &str, raw: serde_json::Value) -> Result<
         usage,
         raw: Some(raw),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Reasoning, ReasoningEffort};
+    use serde_json::json;
+
+    fn provider() -> OpenAiCompatibleProvider {
+        OpenAiCompatibleProvider::new(
+            OpenAiCompatibleConfig::new("local", "Local", "http://127.0.0.1:1/v1")
+                .with_default_model("test-model"),
+        )
+        .expect("provider")
+    }
+
+    /// Plain text must stay a bare string: the shape every OpenAI-compatible
+    /// server accepts, and the one that keeps existing requests byte-identical.
+    #[test]
+    fn text_content_stays_a_plain_string() {
+        assert_eq!(content_to_openai(&Content::Text("hi".into())), json!("hi"));
+    }
+
+    /// The regression this fixes: `Content::Parts` used to be flattened with
+    /// `content.text()`, which turned an image into its URL prose — the model
+    /// read the base64 string instead of seeing the picture.
+    #[test]
+    fn parts_content_becomes_typed_blocks() {
+        let content = Content::Parts(vec![
+            ContentPart::Text {
+                text: "look".into(),
+            },
+            ContentPart::ImageUrl {
+                url: "data:image/png;base64,QUJD".into(),
+            },
+        ]);
+        assert_eq!(
+            content_to_openai(&content),
+            json!([
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}},
+            ])
+        );
+    }
+
+    /// Structured parts have no OpenAI slot; they degrade to text rather than
+    /// vanishing from the request.
+    #[test]
+    fn json_parts_degrade_to_text_instead_of_being_dropped() {
+        let content = Content::Parts(vec![ContentPart::Json {
+            value: json!({"a": 1}),
+        }]);
+        assert_eq!(
+            content_to_openai(&content),
+            json!([{"type": "text", "text": "{\"a\":1}"}])
+        );
+    }
+
+    /// Every field name OpenAI-compatible servers actually use for reasoning.
+    #[test]
+    fn reasoning_field_reads_every_server_spelling() {
+        assert_eq!(
+            reasoning_field(&json!({"reasoning_content": "a"})),
+            Some("a")
+        );
+        assert_eq!(reasoning_field(&json!({"reasoning": "b"})), Some("b"));
+        assert_eq!(reasoning_field(&json!({"thinking": "c"})), Some("c"));
+        assert_eq!(reasoning_field(&json!({})), None);
+        // A non-string value is not reasoning text.
+        assert_eq!(reasoning_field(&json!({"reasoning": 7})), None);
+    }
+
+    /// The non-streaming path must carry reasoning too, not only the stream.
+    #[test]
+    fn buffered_response_extracts_reasoning_content() {
+        let raw = json!({
+            "model": "thinker",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "answer",
+                    "reasoning_content": "ponder",
+                },
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
+        });
+        let response = parse_openai_chat_response("local", raw).expect("response");
+        assert_eq!(response.text(), "answer");
+        assert_eq!(response.message.reasoning.as_deref(), Some("ponder"));
+    }
+
+    /// A server that sends no reasoning must leave the field `None`, not an
+    /// empty string a harness would render as an empty thinking block.
+    #[test]
+    fn buffered_response_without_reasoning_leaves_it_none() {
+        let raw = json!({
+            "model": "plain",
+            "choices": [{"message": {"role": "assistant", "content": "hi"}}],
+        });
+        let response = parse_openai_chat_response("local", raw).expect("response");
+        assert_eq!(response.message.reasoning, None);
+    }
+
+    /// The knob OpenAI-compatible reasoning servers actually read.
+    #[test]
+    fn effort_reasoning_becomes_reasoning_effort() {
+        let body = provider()
+            .build_chat_body(
+                &ChatRequest::new(vec![Message::user("hi")]).reasoning(Reasoning::high()),
+            )
+            .expect("body");
+        assert_eq!(body["reasoning_effort"], json!("high"));
+    }
+
+    /// No reasoning requested means no field at all, so requests to servers
+    /// that reject unknown parameters stay byte-identical.
+    #[test]
+    fn no_reasoning_request_sends_no_reasoning_field() {
+        let body = provider()
+            .build_chat_body(&ChatRequest::new(vec![Message::user("hi")]))
+            .expect("body");
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    /// A token budget is not an effort level. Mapping one onto the other would
+    /// invent a knob this server may not have, so it is left to `extra`.
+    #[test]
+    fn budget_only_reasoning_is_not_mistranslated_into_effort() {
+        let body = provider()
+            .build_chat_body(
+                &ChatRequest::new(vec![Message::user("hi")]).reasoning(Reasoning::budget(4096)),
+            )
+            .expect("body");
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "a token budget is not an effort level"
+        );
+    }
+
+    /// Both knobs at once: effort on the wire, budget via `extra` for servers
+    /// that understand it.
+    #[test]
+    fn effort_and_budget_coexist() {
+        let body = provider()
+            .build_chat_body(
+                &ChatRequest::new(vec![Message::user("hi")])
+                    .reasoning(Reasoning {
+                        effort: Some(ReasoningEffort::Medium),
+                        budget_tokens: Some(2048),
+                    })
+                    .extra("reasoning", json!({"max_tokens": 2048})),
+            )
+            .expect("body");
+        assert_eq!(body["reasoning_effort"], json!("medium"));
+        assert_eq!(body["reasoning"], json!({"max_tokens": 2048}));
+    }
 }

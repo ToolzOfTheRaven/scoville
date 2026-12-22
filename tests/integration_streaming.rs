@@ -411,3 +411,210 @@ async fn streaming_surfaces_http_errors_and_sse_error_events() {
     assert!(matches!(event, StreamEvent::Error { message } if message == "stream interrupted"));
     assert!(stream.next().await.is_none());
 }
+
+/// Reasoning must stream as its own events, ahead of the answer text, and the
+/// `Done` response must carry it separately — a harness renders chain-of-thought
+/// distinctly, so mixing it into `text()` would put it in the visible reply.
+#[tokio::test]
+async fn openai_compatible_streams_reasoning_deltas() {
+    let sse_body = [
+        sse(
+            "message",
+            &json!({
+                "model": "thinker",
+                "choices": [{"index": 0, "delta": {"reasoning_content": "pon"}}]
+            })
+            .to_string(),
+        ),
+        sse(
+            "message",
+            &json!({
+                "model": "thinker",
+                "choices": [{"index": 0, "delta": {"reasoning_content": "der"}}]
+            })
+            .to_string(),
+        ),
+        sse(
+            "message",
+            &json!({
+                "model": "thinker",
+                "choices": [{"index": 0, "delta": {"content": "answer"}}]
+            })
+            .to_string(),
+        ),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+
+    let (base_url, _handle) = spawn_sse_server(200, "text/event-stream", sse_body).await;
+    let provider = OpenAiCompatibleProvider::new(
+        OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
+            .with_default_model("thinker"),
+    )
+    .expect("provider");
+
+    let mut stream = provider
+        .chat_stream(ChatRequest::new(vec![Message::user("hi")]))
+        .await
+        .expect("stream");
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("event"));
+    }
+
+    let reasoning: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::ReasoningDelta { delta } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reasoning,
+        vec!["pon", "der"],
+        "reasoning deltas in arrival order"
+    );
+
+    // Order matters: both reasoning deltas precede the answer text.
+    let kinds: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::ReasoningDelta { .. } => Some("reasoning"),
+            StreamEvent::TextDelta { .. } => Some("text"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, vec!["reasoning", "reasoning", "text"]);
+
+    match events.last().expect("done") {
+        StreamEvent::Done { response } => {
+            assert_eq!(
+                response.text(),
+                "answer",
+                "reasoning stays out of the answer"
+            );
+            assert_eq!(
+                response.message.reasoning.as_deref(),
+                Some("ponder"),
+                "accumulated reasoning rides on Done"
+            );
+        }
+        other => panic!("expected Done, got {other:?}"),
+    }
+}
+
+/// A server with no reasoning must emit no `ReasoningDelta` at all, so a
+/// harness never renders an empty thinking block.
+#[tokio::test]
+async fn openai_compatible_without_reasoning_emits_no_reasoning_events() {
+    let sse_body = [
+        sse(
+            "message",
+            &json!({
+                "model": "plain",
+                "choices": [{"index": 0, "delta": {"content": "hi"}}]
+            })
+            .to_string(),
+        ),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+
+    let (base_url, _handle) = spawn_sse_server(200, "text/event-stream", sse_body).await;
+    let provider = OpenAiCompatibleProvider::new(
+        OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
+            .with_default_model("plain"),
+    )
+    .expect("provider");
+
+    let mut stream = provider
+        .chat_stream(ChatRequest::new(vec![Message::user("hi")]))
+        .await
+        .expect("stream");
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("event"));
+    }
+
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::ReasoningDelta { .. })),
+        "no reasoning events for a non-reasoning server"
+    );
+    match events.last().expect("done") {
+        StreamEvent::Done { response } => assert_eq!(response.message.reasoning, None),
+        other => panic!("expected Done, got {other:?}"),
+    }
+}
+
+/// Anthropic delivers chain-of-thought as `thinking_delta` blocks. Before this
+/// they fell into the catch-all arm and vanished.
+#[tokio::test]
+async fn anthropic_streams_thinking_deltas() {
+    let sse_body = [
+        sse(
+            "message_start",
+            &json!({
+                "type": "message_start",
+                "message": {"model": "claude-thinker", "usage": {"input_tokens": 2}}
+            })
+            .to_string(),
+        ),
+        sse(
+            "content_block_delta",
+            &json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "pon"}
+            })
+            .to_string(),
+        ),
+        sse(
+            "content_block_delta",
+            &json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "answer"}
+            })
+            .to_string(),
+        ),
+        sse("message_stop", &json!({"type": "message_stop"}).to_string()),
+    ]
+    .concat();
+
+    let (base_url, _handle) = spawn_sse_server(200, "text/event-stream", sse_body).await;
+    let provider = AnthropicProvider::new(
+        AnthropicConfig::default()
+            .with_api_key("test-key")
+            .with_base_url(base_url)
+            .with_default_model("claude-thinker"),
+    )
+    .expect("provider");
+
+    let mut stream = provider
+        .chat_stream(ChatRequest::new(vec![Message::user("hi")]))
+        .await
+        .expect("stream");
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("event"));
+    }
+
+    let reasoning: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::ReasoningDelta { delta } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasoning, vec!["pon"]);
+
+    match events.last().expect("done") {
+        StreamEvent::Done { response } => {
+            assert_eq!(response.text(), "answer");
+            assert_eq!(response.message.reasoning.as_deref(), Some("pon"));
+        }
+        other => panic!("expected Done, got {other:?}"),
+    }
+}

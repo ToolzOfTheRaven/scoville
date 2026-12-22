@@ -5,7 +5,7 @@
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use scoville::{
-    Client, Result, StreamEvent,
+    Client, Reasoning, Result, StreamEvent,
     providers::{LocalBackend, LocalProfile, detect_copilot_cli, register_copilot_adapter},
     types::{ChatRequest, ChatResponse, FinishReason, Message, Usage},
 };
@@ -55,15 +55,22 @@ async fn main() -> Result<()> {
     println!("copilot cli: {:?}", detect_copilot_cli(None));
     register_copilot_adapter(&mut client, HarnessCopilotSession);
 
-    // `streaming`: stream from whichever provider is available.
-    let request = ChatRequest::new(vec![Message::user("Say hello briefly")]);
+    // `streaming`: stream from whichever provider is available. We ask for
+    // chain-of-thought so reasoning-capable providers emit `ReasoningDelta`
+    // ahead of the answer; providers without a reasoning knob ignore it.
+    let request =
+        ChatRequest::new(vec![Message::user("Say hello briefly")]).reasoning(Reasoning::low());
     match client.chat_stream(Some("copilot"), request.clone()).await {
         Ok(mut stream) => {
             while let Some(event) = stream.next().await {
                 match event? {
+                    StreamEvent::ReasoningDelta { delta } => print!("\x1b[2m{delta}\x1b[0m"),
                     StreamEvent::TextDelta { delta } => print!("{delta}"),
                     StreamEvent::Done { response } => {
-                        println!("\n[done: {}]", response.provider)
+                        println!("\n[done: {}]", response.provider);
+                        if let Some(reasoning) = response.reasoning() {
+                            println!("[thought: {reasoning}]");
+                        }
                     }
                     StreamEvent::Error { message } => eprintln!("stream error: {message}"),
                     _ => {}

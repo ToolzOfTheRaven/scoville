@@ -62,6 +62,14 @@ pub enum ContentPart {
 pub struct Message {
     pub role: Role,
     pub content: Content,
+    /// Reasoning/thinking text, kept separate from `content`.
+    ///
+    /// Providers that expose chain-of-thought (OpenAI-compatible
+    /// `reasoning_content`, Anthropic `thinking` blocks) deliver it here, so a
+    /// harness can render it distinctly — or drop it before re-sending the
+    /// conversation — without parsing it back out of the visible reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,6 +85,7 @@ impl Message {
         Self {
             role,
             content: content.into(),
+            reasoning: None,
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
@@ -128,6 +137,104 @@ pub enum ToolChoice {
     Named(String),
 }
 
+/// How much chain-of-thought a reasoning model should spend.
+///
+/// OpenAI-compatible servers expose this as `reasoning_effort`. Providers with
+/// no effort knob (Anthropic) map it onto a token budget via
+/// [`Reasoning::budget_for`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    /// Wire spelling used by OpenAI-compatible servers.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+/// Smallest `budget_tokens` Anthropic accepts for extended thinking.
+pub const MIN_THINKING_BUDGET: u32 = 1024;
+
+/// Thinking budget Scoville picks when a caller asks for an effort level on a
+/// provider that only speaks in token budgets.
+///
+/// Anthropic has no effort knob, so an effort-only request would otherwise be
+/// dropped on the floor. These are Scoville's defaults, not Anthropic's —
+/// callers who care should set [`Reasoning::budget_tokens`] explicitly.
+fn effort_budget(effort: ReasoningEffort) -> u32 {
+    match effort {
+        ReasoningEffort::Low => MIN_THINKING_BUDGET,
+        ReasoningEffort::Medium => 4 * MIN_THINKING_BUDGET,
+        ReasoningEffort::High => 16 * MIN_THINKING_BUDGET,
+    }
+}
+
+/// Requested chain-of-thought behavior.
+///
+/// Both fields are optional because providers expose different knobs:
+/// OpenAI-compatible servers take `reasoning_effort`, Anthropic takes
+/// `thinking.budget_tokens`. Each provider uses the one it understands and
+/// ignores the other rather than failing the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Reasoning {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ReasoningEffort>,
+    /// Token budget for the thinking phase.
+    ///
+    /// Clamped up to [`MIN_THINKING_BUDGET`], and it must stay below the
+    /// request's `max_tokens` or the provider rejects the whole request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<u32>,
+}
+
+impl Reasoning {
+    /// Reasoning at an effort level, leaving the budget to the provider.
+    pub fn low() -> Self {
+        Self::with_effort(ReasoningEffort::Low)
+    }
+    pub fn medium() -> Self {
+        Self::with_effort(ReasoningEffort::Medium)
+    }
+    pub fn high() -> Self {
+        Self::with_effort(ReasoningEffort::High)
+    }
+    pub fn with_effort(effort: ReasoningEffort) -> Self {
+        Self {
+            effort: Some(effort),
+            budget_tokens: None,
+        }
+    }
+    /// An explicit thinking-token budget.
+    pub fn budget(tokens: u32) -> Self {
+        Self {
+            effort: None,
+            budget_tokens: Some(tokens),
+        }
+    }
+    /// Whether nothing was actually requested.
+    pub fn is_empty(&self) -> bool {
+        self.effort.is_none() && self.budget_tokens.is_none()
+    }
+    /// The budget this request implies, clamped to the provider minimum.
+    ///
+    /// Falls back to a per-effort default when only an effort was given, so an
+    /// effort-only request still asks for thinking instead of vanishing.
+    pub fn budget_for(&self) -> Option<u32> {
+        self.budget_tokens
+            .or_else(|| self.effort.map(effort_budget))
+            .map(|tokens| tokens.max(MIN_THINKING_BUDGET))
+    }
+}
+
 /// Unified chat/completion request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatRequest {
@@ -149,6 +256,10 @@ pub struct ChatRequest {
     pub tool_choice: Option<ToolChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_format: Option<ResponseFormat>,
+    /// Requested chain-of-thought behavior. `None` leaves it to the provider's
+    /// default, which for most models means no thinking at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<Reasoning>,
     /// Provider-specific passthrough options.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -166,6 +277,7 @@ impl ChatRequest {
             tools: Vec::new(),
             tool_choice: None,
             response_format: None,
+            reasoning: None,
             extra: BTreeMap::new(),
         }
     }
@@ -190,6 +302,11 @@ impl ChatRequest {
         self.extra.insert(key.into(), value);
         self
     }
+    /// Ask the model to think before answering.
+    pub fn reasoning(mut self, reasoning: Reasoning) -> Self {
+        self.reasoning = Some(reasoning);
+        self
+    }
 }
 
 #[cfg(test)]
@@ -200,6 +317,64 @@ mod tests {
     fn message_text_extracts() {
         let msg = Message::assistant("hello");
         assert_eq!(msg.content.text(), "hello");
+    }
+
+    #[test]
+    fn reasoning_builder_sets_the_field() {
+        let req = ChatRequest::new(vec![Message::user("hi")]).reasoning(Reasoning::high());
+        assert_eq!(req.reasoning, Some(Reasoning::high()));
+        // Omitted from the wire when unset, so old payloads stay byte-identical.
+        let plain = ChatRequest::new(vec![Message::user("hi")]);
+        assert!(
+            serde_json::to_string(&plain)
+                .expect("json")
+                .strip_prefix('{')
+                .is_some()
+        );
+        assert!(
+            !serde_json::to_string(&plain)
+                .expect("json")
+                .contains("reasoning")
+        );
+    }
+
+    #[test]
+    fn budget_for_clamps_to_the_provider_minimum() {
+        // Anthropic rejects anything under 1024, so a small ask is raised
+        // rather than sent and rejected server-side.
+        assert_eq!(Reasoning::budget(7).budget_for(), Some(MIN_THINKING_BUDGET));
+        assert_eq!(Reasoning::budget(4096).budget_for(), Some(4096));
+    }
+
+    #[test]
+    fn effort_only_request_still_implies_a_budget() {
+        // The bug this prevents: an effort-only request on Anthropic used to
+        // ask for nothing, because Anthropic has no effort knob.
+        assert_eq!(Reasoning::low().budget_for(), Some(MIN_THINKING_BUDGET));
+        let low = Reasoning::low().budget_for().expect("budget");
+        let medium = Reasoning::medium().budget_for().expect("budget");
+        let high = Reasoning::high().budget_for().expect("budget");
+        assert!(
+            medium > low && high > medium,
+            "effort must scale the budget"
+        );
+        assert!(Reasoning::default().is_empty());
+        assert_eq!(Reasoning::default().budget_for(), None);
+    }
+
+    #[test]
+    fn chat_response_reasoning_is_none_when_absent() {
+        let mut response = ChatResponse {
+            provider: "p".to_owned(),
+            model: "m".to_owned(),
+            message: Message::assistant("hi"),
+            finish_reason: None,
+            usage: Usage::default(),
+            raw: None,
+        };
+        assert_eq!(response.reasoning(), None);
+        response.message.reasoning = Some("ponder".to_owned());
+        assert_eq!(response.reasoning(), Some("ponder"));
     }
 
     #[test]
@@ -270,6 +445,14 @@ impl ChatResponse {
     pub fn text(&self) -> String {
         self.message.content.text()
     }
+
+    /// Chain-of-thought text, if the provider exposed any.
+    ///
+    /// `None` — never an empty string — when the model did not think, so a
+    /// harness can tell "no reasoning" apart from "empty reasoning".
+    pub fn reasoning(&self) -> Option<&str> {
+        self.message.reasoning.as_deref()
+    }
 }
 
 /// A streaming event.
@@ -278,6 +461,12 @@ impl ChatResponse {
 pub enum StreamEvent {
     /// Incremental text.
     TextDelta { delta: String },
+    /// Incremental reasoning/thinking text, emitted ahead of the `TextDelta`s
+    /// it belongs to.
+    ///
+    /// Its own variant so a harness can render chain-of-thought separately
+    /// from the answer. Providers that do not expose reasoning never emit it.
+    ReasoningDelta { delta: String },
     /// Incremental tool call data.
     ToolCallDelta {
         index: usize,

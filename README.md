@@ -32,6 +32,7 @@ Scoville provides a stable, harness-friendly abstraction:
 ## Features
 
 - **Unified chat API** — send the same `ChatRequest` to different providers
+- **Reasoning / chain-of-thought** — ask for a model's thinking with one `Reasoning` knob and stream it separately via `StreamEvent::ReasoningDelta` (Anthropic extended thinking + OpenAI-compatible `reasoning_content`/`reasoning_effort`)
 - **Built-in providers**
   - **OpenAI-compatible** (llama.cpp, Strata, Ollama, LM Studio, vLLM, proxies)
   - **Anthropic** (Messages API — API key or Claude Code CLI OAuth)
@@ -85,10 +86,10 @@ All features below are implemented; the second column indicates whether a featur
 
 ```toml
 [dependencies]
-scoville = { version = "0.1.0-alpha.1", features = ["full"] }
+scoville = { version = "0.1.0-alpha.2", features = ["full"] }
 ```
 
-> **Alpha note:** `0.1.0-alpha.1` is a pre-release. Cargo never resolves pre-release
+> **Alpha note:** `0.1.0-alpha.2` is a pre-release. Cargo never resolves pre-release
 > versions implicitly, so `scoville = "0.1"` will **not** match it — you have to name
 > the exact version as above (or pass `--precise` to `cargo add`). Once `0.1.0` lands,
 > plain `"0.1"` works again.
@@ -232,7 +233,7 @@ client.register_auth_provider(copilot_proxy);
 
 ## Streaming (`streaming`)
 
-Enable the `streaming` feature for SSE streaming across OpenAI-compatible providers (including local servers, OpenRouter, and Copilot proxy) and Anthropic's Messages API. All providers emit the same [`StreamEvent`] enum: `TextDelta`, `ToolCallDelta`, `Metadata`, `Done`, and `Error`.
+Enable the `streaming` feature for SSE streaming across OpenAI-compatible providers (including local servers, OpenRouter, and Copilot proxy) and Anthropic's Messages API. All providers emit the same [`StreamEvent`] enum: `ReasoningDelta`, `TextDelta`, `ToolCallDelta`, `Metadata`, `Done`, and `Error`.
 
 ```rust,no_run
 use futures_util::StreamExt;
@@ -248,6 +249,40 @@ while let Some(event) = stream.next().await {
         StreamEvent::TextDelta { delta } => print!("{delta}"),
         StreamEvent::Done { response } => println!("\n[{}]", response.usage.total_tokens.unwrap_or(0)),
         StreamEvent::Error { message } => eprintln!("stream error: {message}"),
+        _ => {}
+    }
+}
+# Ok(()) }
+```
+
+### Reasoning / chain-of-thought
+
+Reasoning-capable models think before they answer. Scoville models that as a first-class
+concept: attach a `Reasoning` request to ask for thinking, and the provider streams it as
+`ReasoningDelta` events *ahead of* the answer, then reports the accumulated thought on
+`ChatResponse::reasoning()`. Providers without a reasoning knob simply ignore the request.
+
+```rust,no_run
+use futures_util::StreamExt;
+use scoville::{Client, Reasoning, StreamEvent, types::{ChatRequest, Message}};
+
+# async fn example(client: Client) -> scoville::Result<()> {
+let request = ChatRequest::new(vec![Message::user("Prove √2 is irrational.")])
+    // Effort levels map to `reasoning_effort` (OpenAI-compatible) or a token
+    // budget (Anthropic). Use `Reasoning::budget(n)` to set an explicit budget.
+    .reasoning(Reasoning::high());
+
+let mut stream = client.chat_stream(Some("anthropic"), request).await?;
+while let Some(event) = stream.next().await {
+    match event? {
+        // Chain-of-thought, rendered distinctly from the answer.
+        StreamEvent::ReasoningDelta { delta } => print!("\x1b[2m{delta}\x1b[0m"),
+        StreamEvent::TextDelta { delta } => print!("{delta}"),
+        StreamEvent::Done { response } => {
+            if let Some(thought) = response.reasoning() {
+                eprintln!("\n[thought: {thought}]");
+            }
+        }
         _ => {}
     }
 }

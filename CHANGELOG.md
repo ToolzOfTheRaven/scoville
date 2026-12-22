@@ -7,8 +7,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.1.0-alpha.2] - 2026-12-22
+
+Second alpha. Adds reasoning / chain-of-thought streaming on top of `alpha.1`.
+The API is still **not** stable — pin the exact version if you depend on it.
+
 ### Added
 
+- **Reasoning / chain-of-thought streaming** — a unified `Reasoning` request knob
+  (`Reasoning::low()/medium()/high()/budget(n)`) and a `StreamEvent::ReasoningDelta`
+  variant, so a harness can render a model's thinking separately from its answer.
+  Anthropic extended thinking (`thinking` blocks / `thinking_delta`) and
+  OpenAI-compatible reasoning (`reasoning_content` / `reasoning_effort`) are wired
+  end to end — both the streaming and buffered paths — and accumulated reasoning
+  rides on `ChatResponse::reasoning()` / `Message.reasoning`. OpenRouter, Copilot
+  and local profiles inherit it through the OpenAI-compatible provider.
 - `[package.metadata.docs.rs]` so docs.rs builds the full feature surface instead of
   only the default `native-providers` set.
 
@@ -66,5 +79,6 @@ All six feature combinations build with zero warnings, and `cargo clippy
 --all-features
 ```
 
-[Unreleased]: https://github.com/ToolzOfTheRaven/scoville/compare/v0.1.0-alpha.1...HEAD
+[Unreleased]: https://github.com/ToolzOfTheRaven/scoville/compare/v0.1.0-alpha.2...HEAD
+[0.1.0-alpha.2]: https://github.com/ToolzOfTheRaven/scoville/releases/tag/v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/ToolzOfTheRaven/scoville/releases/tag/v0.1.0-alpha.1

@@ -8,7 +8,10 @@ use crate::{
         AuthProvider, AuthState, AuthStatus, InferenceProvider, LoginAction, LoginOptions,
         ProviderInfo,
     },
-    types::{ChatRequest, ChatResponse, FinishReason, Message, ModelInfo, Role, Usage},
+    types::{
+        ChatRequest, ChatResponse, Content, ContentPart, FinishReason, Message, ModelInfo, Role,
+        Usage,
+    },
 };
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
@@ -27,6 +30,14 @@ const CLAUDE_OAUTH_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token
 const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 /// Beta headers required when using a Claude subscription OAuth token.
 const CLAUDE_OAUTH_BETAS: &str = "claude-code-20250219,oauth-2025-04-20";
+/// `max_tokens` used when the caller did not set one.
+const DEFAULT_MAX_TOKENS: u32 = 1024;
+/// Answer headroom placed above a thinking budget when the caller left
+/// `max_tokens` unset.
+///
+/// Thinking tokens are billed against the same ceiling as the answer, so the
+/// ceiling has to sit above the budget or Anthropic rejects the request.
+const THINKING_MAX_TOKENS_HEADROOM: u32 = 4096;
 
 /// Configuration for the Anthropic Messages API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -392,11 +403,24 @@ impl AnthropicProvider {
     fn build_chat_body(&self, request: &ChatRequest) -> serde_json::Value {
         let model = self.resolve_model(request);
         let (system, messages) = split_system_messages(&request.messages);
+        let thinking_budget = request.reasoning.as_ref().and_then(|r| r.budget_for());
+        let max_tokens = match thinking_budget {
+            Some(budget) => thinking_max_tokens(request.max_tokens, budget),
+            None => request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+        };
         let mut body = serde_json::json!({
             "model": model,
             "messages": messages,
-            "max_tokens": request.max_tokens.unwrap_or(1024),
+            "max_tokens": max_tokens,
         });
+        // Extended thinking is opt-in: without this block Anthropic emits no
+        // `thinking_delta` at all, so the stream side would never fire.
+        if let Some(budget) = thinking_budget {
+            body["thinking"] = serde_json::json!({
+                "type": "enabled",
+                "budget_tokens": budget,
+            });
+        }
         if let Some(system) = system {
             body["system"] = serde_json::json!(system);
         }
@@ -476,6 +500,7 @@ impl AnthropicProvider {
             let mut events = Box::pin(events);
             let mut model = Some(fallback_model);
             let mut text = String::new();
+            let mut reasoning_text = String::new();
             let mut tool_calls: BTreeMap<usize, crate::types::ToolCall> = BTreeMap::new();
             let mut input_tokens: Option<u32> = None;
             let mut output_tokens: Option<u32> = None;
@@ -554,6 +579,16 @@ impl AnthropicProvider {
                                             yield crate::types::StreamEvent::TextDelta { delta: s.to_owned() };
                                         }
                                 }
+                                Some("thinking_delta") => {
+                                    if let Some(s) = delta.get("thinking").and_then(|v| v.as_str())
+                                        && !s.is_empty()
+                                    {
+                                        reasoning_text.push_str(s);
+                                        yield crate::types::StreamEvent::ReasoningDelta {
+                                            delta: s.to_owned(),
+                                        };
+                                    }
+                                }
                                 Some("input_json_delta") => {
                                     let index = payload.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                                     if let Some(partial) = delta.get("partial_json").and_then(|v| v.as_str())
@@ -610,6 +645,9 @@ impl AnthropicProvider {
             };
             let mut message = Message::assistant(text);
             message.tool_calls = tool_calls.into_values().collect();
+            if !reasoning_text.is_empty() {
+                message.reasoning = Some(reasoning_text);
+            }
             yield crate::types::StreamEvent::Done {
                 response: ChatResponse {
                     provider: "anthropic".to_owned(),
@@ -934,28 +972,104 @@ fn default_model_info(id: &str) -> ModelInfo {
     }
 }
 
+/// `max_tokens` for a request carrying a thinking budget.
+///
+/// Anthropic rejects the whole request when `max_tokens` does not exceed
+/// `budget_tokens`, so a budget that would swallow the answer ceiling raises
+/// the ceiling instead of failing at the API. A ceiling already above the
+/// budget is left exactly as the caller set it.
+fn thinking_max_tokens(requested: Option<u32>, budget: u32) -> u32 {
+    let floor = budget.saturating_add(THINKING_MAX_TOKENS_HEADROOM);
+    requested.map_or(floor, |max| max.max(floor))
+}
+
+/// Convert unified content to the Anthropic wire shape.
+///
+/// `Content::Text` stays a plain string. `Content::Parts` becomes a block
+/// array, so an image survives the round trip instead of being flattened into
+/// its URL text — Anthropic would otherwise read a `data:` URL as prose rather
+/// than see the picture.
+fn content_to_anthropic(content: &Content) -> serde_json::Value {
+    match content {
+        Content::Text(text) => serde_json::json!(text),
+        Content::Parts(parts) => {
+            let mut blocks: Vec<serde_json::Value> = Vec::new();
+            for part in parts {
+                match part {
+                    ContentPart::Text { text } => {
+                        if !text.is_empty() {
+                            blocks.push(serde_json::json!({"type": "text", "text": text}));
+                        }
+                    }
+                    ContentPart::ImageUrl { url } => {
+                        if let Some(source) = image_source(url) {
+                            blocks.push(serde_json::json!({"type": "image", "source": source}));
+                        }
+                    }
+                    ContentPart::Json { value } => blocks.push(serde_json::json!({
+                        "type": "text",
+                        "text": value.to_string(),
+                    })),
+                }
+            }
+            serde_json::Value::Array(blocks)
+        }
+    }
+}
+
+/// Anthropic `image.source` for one URL: a `data:` URL becomes a base64
+/// source, anything else a `url` source. Non-base64 data URLs are dropped —
+/// Anthropic only accepts raw base64 there.
+fn image_source(url: &str) -> Option<serde_json::Value> {
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (meta, data) = rest.split_once(',')?;
+        let mut media_type = "image/png";
+        let mut is_base64 = false;
+        for param in meta.split(';') {
+            if param.is_empty() {
+                continue;
+            }
+            if param == "base64" {
+                is_base64 = true;
+            } else {
+                media_type = param;
+            }
+        }
+        return is_base64.then(
+            || serde_json::json!({"type": "base64", "media_type": media_type, "data": data}),
+        );
+    }
+    Some(serde_json::json!({"type": "url", "url": url}))
+}
+
 fn split_system_messages(messages: &[Message]) -> (Option<String>, Vec<serde_json::Value>) {
     let mut system_parts: Vec<String> = Vec::new();
     let mut out: Vec<serde_json::Value> = Vec::new();
     for msg in messages {
         match msg.role {
             Role::System => system_parts.push(msg.content.text()),
-            Role::User => {
-                out.push(serde_json::json!({"role":"user","content": msg.content.text()}))
-            }
+            Role::User => out.push(serde_json::json!({
+                "role": "user",
+                "content": content_to_anthropic(&msg.content),
+            })),
             Role::Assistant => {
-                if msg.tool_calls.is_empty() {
+                // Plain-text turns keep the string form every server accepts;
+                // Parts or tool calls need the block array.
+                if msg.tool_calls.is_empty() && matches!(msg.content, Content::Text(_)) {
                     out.push(serde_json::json!({"role":"assistant","content": msg.content.text()}));
                 } else {
-                    let mut blocks: Vec<serde_json::Value> = Vec::new();
-                    let text = msg.content.text();
-                    if !text.is_empty() {
-                        blocks.push(serde_json::json!({"type":"text","text": text}));
-                    }
+                    let mut blocks: Vec<serde_json::Value> =
+                        match content_to_anthropic(&msg.content) {
+                            serde_json::Value::Array(items) => items,
+                            other => vec![other],
+                        };
                     for tc in &msg.tool_calls {
                         let input = serde_json::from_str::<serde_json::Value>(&tc.arguments)
                             .unwrap_or_else(|_| serde_json::json!({"_raw": tc.arguments}));
                         blocks.push(serde_json::json!({"type":"tool_use","id": tc.id, "name": tc.name, "input": input}));
+                    }
+                    if blocks.is_empty() {
+                        blocks.push(serde_json::json!({"type":"text","text":""}));
                     }
                     out.push(serde_json::json!({"role":"assistant","content": blocks}));
                 }
@@ -984,6 +1098,7 @@ fn parse_anthropic_response(raw: serde_json::Value) -> Result<ChatResponse> {
         .unwrap_or("unknown")
         .to_owned();
     let mut text = String::new();
+    let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
     if let Some(content) = raw.get("content").and_then(|v| v.as_array()) {
         for block in content {
@@ -994,6 +1109,16 @@ fn parse_anthropic_response(raw: serde_json::Value) -> Result<ChatResponse> {
                             text.push('\n');
                         }
                         text.push_str(t);
+                    }
+                }
+                Some("thinking") => {
+                    if let Some(t) = block.get("thinking").and_then(|v| v.as_str())
+                        && !t.is_empty()
+                    {
+                        if !reasoning.is_empty() {
+                            reasoning.push('\n');
+                        }
+                        reasoning.push_str(t);
                     }
                 }
                 Some("tool_use") => {
@@ -1024,6 +1149,9 @@ fn parse_anthropic_response(raw: serde_json::Value) -> Result<ChatResponse> {
     }
     let mut message = Message::assistant(text);
     message.tool_calls = tool_calls;
+    if !reasoning.is_empty() {
+        message.reasoning = Some(reasoning);
+    }
 
     let finish_reason = raw
         .get("stop_reason")
@@ -1070,7 +1198,175 @@ fn parse_anthropic_response(raw: serde_json::Value) -> Result<ChatResponse> {
 mod tests {
     use super::*;
     use crate::cli_auth::now_ms;
+    use crate::types::{MIN_THINKING_BUDGET, Reasoning};
     use serde_json::json;
+
+    fn provider() -> AnthropicProvider {
+        AnthropicProvider::new(AnthropicConfig::default().with_api_key("test-key"))
+            .expect("provider")
+    }
+
+    /// Thinking is opt-in on Anthropic: no `reasoning` means no `thinking` key,
+    /// so requests that never asked for it stay byte-identical.
+    #[test]
+    fn anthropic_omits_thinking_when_not_requested() {
+        let body = provider().build_chat_body(&ChatRequest::new(vec![Message::user("hi")]));
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["max_tokens"], json!(DEFAULT_MAX_TOKENS));
+    }
+
+    /// The wire shape Anthropic accepts for extended thinking.
+    #[test]
+    fn anthropic_sends_an_enabled_thinking_block() {
+        let body = provider().build_chat_body(
+            &ChatRequest::new(vec![Message::user("hi")]).reasoning(Reasoning::budget(4096)),
+        );
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 4096})
+        );
+    }
+
+    /// Anthropic has no effort knob, so an effort-only request is mapped onto a
+    /// budget. Without that mapping it would silently ask for nothing.
+    #[test]
+    fn anthropic_maps_effort_onto_a_budget() {
+        let body = provider().build_chat_body(
+            &ChatRequest::new(vec![Message::user("hi")]).reasoning(Reasoning::low()),
+        );
+        assert_eq!(
+            body["thinking"]["budget_tokens"],
+            json!(MIN_THINKING_BUDGET)
+        );
+    }
+
+    /// The 400 this prevents: Anthropic rejects the request when `max_tokens`
+    /// does not exceed `budget_tokens`, because thinking is billed against the
+    /// same ceiling as the answer.
+    #[test]
+    fn anthropic_raises_max_tokens_above_the_thinking_budget() {
+        let provider = provider();
+        // A ceiling smaller than the budget is raised, not sent and rejected.
+        let raised = provider.build_chat_body(
+            &ChatRequest::new(vec![Message::user("hi")])
+                .max_tokens(1024)
+                .reasoning(Reasoning::budget(4096)),
+        );
+        assert!(
+            raised["max_tokens"].as_u64().expect("number") > 4096,
+            "ceiling must clear the budget"
+        );
+        // A ceiling already above the budget is left exactly as set.
+        let kept = provider.build_chat_body(
+            &ChatRequest::new(vec![Message::user("hi")])
+                .max_tokens(16_384)
+                .reasoning(Reasoning::budget(4096)),
+        );
+        assert_eq!(kept["max_tokens"], json!(16_384));
+    }
+
+    /// An explicit `extra` passthrough still wins over the derived thinking
+    /// block, so callers can reach shapes Scoville does not model yet.
+    #[test]
+    fn anthropic_extra_cannot_clobber_a_known_field() {
+        let body = provider().build_chat_body(
+            &ChatRequest::new(vec![Message::user("hi")])
+                .extra("model", json!("sneaky"))
+                .extra("thinking", json!({"type": "disabled"})),
+        );
+        assert_eq!(
+            body["model"],
+            json!(AnthropicConfig::default().default_model)
+        );
+    }
+
+    /// Plain text keeps the string form; only Parts need blocks.
+    #[test]
+    fn anthropic_text_content_stays_a_plain_string() {
+        assert_eq!(
+            content_to_anthropic(&Content::Text("hi".into())),
+            json!("hi")
+        );
+    }
+
+    /// The regression this fixes: Parts were flattened with `content.text()`,
+    /// so an image reached Anthropic as a base64 string instead of an image
+    /// block — the model read the payload instead of seeing the picture.
+    #[test]
+    fn anthropic_parts_content_becomes_blocks() {
+        let content = Content::Parts(vec![
+            ContentPart::Text {
+                text: "look".into(),
+            },
+            ContentPart::ImageUrl {
+                url: "data:image/png;base64,QUJD".into(),
+            },
+        ]);
+        assert_eq!(
+            content_to_anthropic(&content),
+            json!([
+                {"type": "text", "text": "look"},
+                {"type": "image", "source": {
+                    "type": "base64", "media_type": "image/png", "data": "QUJD"
+                }},
+            ])
+        );
+    }
+
+    /// Empty text parts are skipped so the block array never carries an empty
+    /// text block, which Anthropic rejects.
+    #[test]
+    fn anthropic_skips_empty_text_parts() {
+        let content = Content::Parts(vec![ContentPart::Text {
+            text: String::new(),
+        }]);
+        assert_eq!(content_to_anthropic(&content), json!([]));
+    }
+
+    /// Remote URLs use Anthropic's `url` source; only base64 data URLs become
+    /// `base64` sources, and a non-base64 data URL is dropped rather than sent
+    /// in a shape the API rejects.
+    #[test]
+    fn anthropic_image_source_covers_data_and_remote_urls() {
+        assert_eq!(
+            image_source("data:image/jpeg;base64,/9j/"),
+            Some(json!({"type": "base64", "media_type": "image/jpeg", "data": "/9j/"}))
+        );
+        assert_eq!(
+            image_source("https://example.com/a.png"),
+            Some(json!({"type": "url", "url": "https://example.com/a.png"}))
+        );
+        assert_eq!(image_source("data:image/png,notbase64"), None);
+    }
+
+    /// Thinking blocks are reasoning, not answer text — the bug this fixes was
+    /// them being discarded entirely.
+    #[test]
+    fn anthropic_response_collects_thinking_blocks() {
+        let raw = json!({
+            "model": "claude-stream",
+            "content": [
+                {"type": "thinking", "thinking": "ponder"},
+                {"type": "text", "text": "answer"},
+            ],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 3, "output_tokens": 2},
+        });
+        let response = parse_anthropic_response(raw).expect("response");
+        assert_eq!(response.text(), "answer");
+        assert_eq!(response.message.reasoning.as_deref(), Some("ponder"));
+    }
+
+    /// No thinking block means `None`, never an empty string.
+    #[test]
+    fn anthropic_response_without_thinking_leaves_it_none() {
+        let raw = json!({
+            "model": "claude-stream",
+            "content": [{"type": "text", "text": "hi"}],
+        });
+        let response = parse_anthropic_response(raw).expect("response");
+        assert_eq!(response.message.reasoning, None);
+    }
 
     #[test]
     fn parses_full_claude_credentials_file() {

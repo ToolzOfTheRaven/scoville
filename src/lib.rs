@@ -14,11 +14,44 @@
 //! - [`providers::OpenRouterProvider`] — OpenRouter (OpenAI-compatible, with attribution headers)
 //! - [`providers::CopilotProvider`] — GitHub Copilot (proxy mode, or external SDK adapter hook)
 //!
+//! ## Reasoning / chain-of-thought
+//!
+//! Reasoning-capable models can think before answering. Attach a [`Reasoning`]
+//! request to ask for it, and providers that support it stream the thought as
+//! [`StreamEvent::ReasoningDelta`] events ahead of the answer, reporting the
+//! accumulated text on [`ChatResponse::reasoning()`]. Anthropic extended thinking
+//! and OpenAI-compatible `reasoning_content`/`reasoning_effort` are both wired up;
+//! providers without a reasoning knob ignore the request.
+//!
+//! ```no_run
+//! # #[cfg(feature = "streaming")]
+//! # async fn demo(client: scoville::Client) -> scoville::Result<()> {
+//! use futures_util::StreamExt;
+//! use scoville::{Reasoning, StreamEvent, types::{ChatRequest, Message}};
+//! let mut stream = client
+//!     .chat_stream(
+//!         Some("anthropic"),
+//!         ChatRequest::new(vec![Message::user("Think, then answer.")])
+//!             .reasoning(Reasoning::high()),
+//!     )
+//!     .await?;
+//! while let Some(event) = stream.next().await {
+//!     match event? {
+//!         StreamEvent::ReasoningDelta { delta } => print!("[thinking] {delta}"),
+//!         StreamEvent::TextDelta { delta } => print!("{delta}"),
+//!         _ => {}
+//!     }
+//! }
+//! # Ok(()) }
+//! ```
+//!
 //! ## Quick start
 //!
 //! ```no_run
-//! use scoville::{Client, providers::OpenAiCompatibleProvider, providers::OpenAiCompatibleConfig, types::{ChatRequest, Message}};
+//! # #[cfg(feature = "native-providers")]
+//! # use scoville::{Client, providers::OpenAiCompatibleProvider, providers::OpenAiCompatibleConfig, types::{ChatRequest, Message}};
 //!
+//! # #[cfg(feature = "native-providers")]
 //! # async fn demo() -> scoville::Result<()> {
 //! let mut client = Client::new();
 //! client.register_provider(OpenAiCompatibleProvider::new(
@@ -30,6 +63,14 @@
 //! ]).model("local-model")).await?;
 //! println!("{}", resp.text());
 //! # Ok(()) }
+//! #
+//! # // The quick start needs `native-providers`, a default feature. Under
+//! # // `--no-default-features` the example compiles to an empty program instead
+//! # // of failing the doctest run.
+//! # fn main() {
+//! #     #[cfg(feature = "native-providers")]
+//! #     let _ = demo;
+//! # }
 //! ```
 //!
 //! ## Optional features
@@ -68,5 +109,6 @@ pub use provider::{
 pub use streaming::{EventStream, SseDecoder, SseEvent, sse_events};
 pub use types::{
     ChatRequest, ChatResponse, Content, ContentPart, FinishReason, Message, ModelCapability,
-    ModelInfo, ResponseFormat, Role, StreamEvent, ToolCall, ToolChoice, ToolDefinition, Usage,
+    ModelInfo, Reasoning, ReasoningEffort, ResponseFormat, Role, StreamEvent, ToolCall, ToolChoice,
+    ToolDefinition, Usage,
 };
