@@ -27,7 +27,7 @@ existing "harness" that registers providers and sends a `ChatRequest`.
 ```
 Cargo.toml            feature flags + [[example]]/[[test]] wiring  <-- read first
 README.md             user-facing docs; keep in sync when API changes
-examples/basic.rs     minimal, default features only
+examples/basic.rs     required-features = ["native-providers"]
 examples/features.rs  required-features = ["full"]
 src/
   lib.rs              crate docs + re-exports (the public surface)
@@ -221,19 +221,28 @@ overrides it and errors with `ProviderNotFound` on an unknown id.
 - Tests that need a feature flag must be declared with `required-features` in
   `Cargo.toml`.
 
-### Known issue (verify before your change, do not reintroduce)
+### Resolved in 0.1.0-alpha.1 (do not reintroduce)
 
-`examples/basic.rs` and `tests/integration_copilot.rs` import
-`scoville::providers::...` but their `[[example]]` / `[[test]]` entries do not
-declare `required-features = ["native-providers"]`. The **library** builds clean
-under every feature combination; these two targets fail under
-`--no-default-features` and `--no-default-features --features copilot`.
-Fixing it means adding `required-features` in `Cargo.toml` — check whether that
-is still true before editing, and re-run the matrix in §3 afterwards.
+Two feature-gating defects were fixed before the first alpha:
 
-Also: `tracing` is declared in `Cargo.toml` but no `tracing::` call sites exist
-in `src/`. Verify with `grep -rn 'tracing' src` before removing it — it may be
-intended for future instrumentation.
+- `examples/basic.rs` imported `scoville::providers::...` with no
+  `required-features`, so `cargo build --no-default-features --example basic`
+  failed with `unresolved import`. Its `[[example]]` entry now declares
+  `required-features = ["native-providers"]`.
+- `tracing` was declared in `Cargo.toml` with zero `tracing::` call sites in
+  `src/`, emitting an `unused dependency` warning for every downstream user.
+  It has been removed. If instrumentation comes back, re-add the dependency in
+  the same commit as its first call site — not before.
+
+`tests/integration_copilot.rs` was **never** affected; it already declared
+`required-features = ["copilot"]`. An earlier revision of this file claimed
+otherwise, which was simply wrong.
+
+**Invariant to preserve:** every `[[example]]` and `[[test]]` target touching a
+feature-gated item must declare the features it needs. Verify with the §3 matrix
+— note it uses `--all-targets`, which is what compiles examples and tests at
+all. A bare `cargo build --no-default-features` will *not* catch this, because
+it does not build examples or tests.
 
 ---
 
@@ -265,3 +274,42 @@ intended for future instrumentation.
 | Public API change | `src/lib.rs` re-exports + README + doctest |
 | Wire-format bug | the `build_*_body` / `parse_*_response` fns, then `tests/integration_http.rs` |
 | Feature-flag breakage | `Cargo.toml` + the matrix in §3 |
+| Cutting a release | §10 below |
+
+---
+
+## 10. Releasing
+
+Run these in order. Skipping step 3 is how a release ships broken.
+
+1. **Bump `version`** in `Cargo.toml`. Pre-releases use an `-alpha.N` / `-beta.N`
+   suffix (`0.1.0-alpha.1`). Cargo never resolves pre-releases implicitly, so any
+   README snippet must name the **exact** version — `scoville = "0.1"` will not
+   match `0.1.0-alpha.1`.
+2. **Update `CHANGELOG.md`** — move entries out of `[Unreleased]` into a dated
+   section and refresh the compare links at the bottom. It ships in the tarball,
+   so it must be accurate before `cargo publish`, not after.
+3. **Run the full gate set.** All four must be clean:
+   ```bash
+   cargo fmt --check
+   cargo clippy --all-features --all-targets   # 0 warnings
+   cargo test --all-features
+   # plus the §3 feature matrix
+   ```
+4. **Inspect the tarball** — `cargo package --list --allow-dirty`. Confirm no
+   stray files, no fixtures with credentials, and that `CHANGELOG.md` is present.
+5. **Commit, tag, push:**
+   ```bash
+   git tag -a vX.Y.Z -m "Scoville X.Y.Z"
+   git push origin main --tags
+   ```
+6. **GitHub release:** `gh release create vX.Y.Z --title "Scoville X.Y.Z" --notes-file ...`
+7. **Publish:** `cargo publish`. Needs `CARGO_REGISTRY_TOKEN`, but prefer
+   `cargo login` — it prompts, so the token never lands in shell history or in
+   `ps` output. Never paste a token into a chat, issue, or CI log; if it does,
+   revoke it on crates.io immediately.
+
+Docs build automatically on publish via `[package.metadata.docs.rs]`
+(`all-features = true`), so the rendered API covers `streaming`, `local` and
+`copilot` rather than only the default feature set. Check https://docs.rs/scoville
+a few minutes after publishing.
