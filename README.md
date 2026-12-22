@@ -64,13 +64,15 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 ### Feature Flags
 
-| Feature | Default | Description |
-|---|---:|---|
-| `native-providers` | ✅ | Built-in HTTP providers (OpenAI-compatible, Anthropic, OpenRouter, Copilot proxy). |
-| `streaming` | ❌ | SSE streaming (`Client::chat_stream`, SSE decoder, streaming for OpenAI-compatible + Anthropic + OpenRouter + Copilot proxy). |
-| `local` | ❌ | Local backend profiles, health checks, readiness waiting, and localhost discovery (`LocalProfile`, `LocalBackend`, `discover_local_backends`). |
-| `copilot` | ❌ | Native Copilot CLI detection and `CopilotSessionAdapter` wiring for `copilot-sdk` integrations. |
-| `full` | ❌ | Enables everything (`native-providers`, `streaming`, `local`, `copilot`). |
+All features below are implemented; the second column indicates whether a feature is enabled by default or must be opted into.
+
+| Feature | Enabled by default | Description |
+|---|---|---|
+| `native-providers` | Yes | Built-in HTTP providers (OpenAI-compatible, Anthropic, OpenRouter, Copilot proxy). |
+| `streaming` | Opt-in | SSE streaming (`Client::chat_stream`, SSE decoder, streaming for OpenAI-compatible + Anthropic + OpenRouter + Copilot proxy). |
+| `local` | Opt-in | Local backend profiles, health checks, readiness waiting, and localhost discovery (`LocalProfile`, `LocalBackend`, `discover_local_backends`). |
+| `copilot` | Opt-in | Native Copilot CLI detection and `CopilotSessionAdapter` wiring for `copilot-sdk` integrations. |
+| `full` | Opt-in | Enables everything (`native-providers`, `streaming`, `local`, `copilot`). |
 
 ```toml
 [dependencies]
