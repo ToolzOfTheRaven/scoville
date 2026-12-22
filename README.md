@@ -26,9 +26,10 @@ Scoville provides a stable, harness-friendly abstraction:
 - **Unified chat API** — send the same `ChatRequest` to different providers
 - **Built-in providers**
   - **OpenAI-compatible** (llama.cpp, Strata, Ollama, LM Studio, vLLM, proxies)
-  - **Anthropic** (Messages API)
+  - **Anthropic** (Messages API — API key or Claude Code CLI OAuth)
   - **OpenRouter** (chat + model listing + attribution headers)
-  - **GitHub Copilot** (OpenAI-compatible proxy mode, plus an adapter hook for native SDK integration)
+  - **GitHub Copilot** (CLI login with token exchange, OpenAI-compatible proxy mode, plus an adapter hook for native SDK integration)
+- **CLI-driven login** — import credentials from `claude auth login` / `copilot login` instead of pasting tokens by hand
 - **Harness snapshot** — one serializable snapshot containing providers, models, and auth states
 - **Auth primitives** — `auth_status`, `login`, `logout` where supported
 - **Provider metadata** — capabilities, auth hints, base URL, display name
@@ -40,9 +41,9 @@ Scoville provides a stable, harness-friendly abstraction:
 | Provider | Built-in | Auth | Notes |
 |---|---:|---:|---|
 | OpenAI-compatible | ✅ | Optional | Works with local/remote servers exposing `/v1/chat/completions` (e.g. llama.cpp, Strata, Ollama, LM Studio, vLLM). |
-| Anthropic | ✅ | API key | Uses `ANTHROPIC_API_KEY` or explicit config. |
+| Anthropic | ✅ | API key or CLI | `ANTHROPIC_API_KEY`, or OAuth credentials imported from the Claude Code CLI (`claude auth login`). |
 | OpenRouter | ✅ | API key | Uses `OPENROUTER_API_KEY`; supports optional attribution headers (`HTTP-Referer`, `X-Title`). |
-| GitHub Copilot | ✅ (proxy/hook) | Provider-specific | Proxy mode via OpenAI-compatible endpoint. Native Copilot runtime is JSON-RPC; integrate native SDKs by implementing `InferenceProvider`. |
+| GitHub Copilot | ✅ (CLI/proxy/hook) | CLI or proxy | Imports GitHub credentials from the Copilot CLI and exchanges them for Copilot session tokens. Proxy mode via an OpenAI-compatible endpoint; native JSON-RPC runtimes can be integrated by implementing `InferenceProvider`. |
 
 ## Installation
 
@@ -186,7 +187,7 @@ println!("{}", response.text());
 # Ok(()) }
 ```
 
-### GitHub Copilot (Proxy or Adapter Hook)
+### GitHub Copilot (CLI Login, Proxy, or Adapter Hook)
 
 ```rust,no_run
 use scoville::{
@@ -197,15 +198,19 @@ use scoville::{
 # fn example() -> scoville::Result<()> {
 let mut client = Client::new();
 
-// Option A: OpenAI-compatible Copilot proxy
+// Option A: CLI mode (the default) — `copilot login`, then token exchange
+let copilot_cli = CopilotProvider::new(CopilotConfig::default())?;
+client.register_auth_provider(copilot_cli);
+
+// Option B: OpenAI-compatible Copilot proxy
 let copilot_proxy = CopilotProvider::new(CopilotConfig::openai_compatible(
     "http://localhost:3000/v1",
     Some("proxy-token".to_string()),
 ))?;
 client.register_auth_provider(copilot_proxy);
 
-// Option B: External/native mode (status + hints; native calls via your adapter)
-// let copilot = CopilotProvider::new(CopilotConfig::default())?;
+// Option C: External/native mode (status + hints; native calls via your adapter)
+// let copilot = CopilotProvider::new(CopilotConfig::external())?;
 // client.register_auth_provider(copilot);
 # Ok(()) }
 ```
@@ -327,6 +332,38 @@ Possible login actions include:
 - `device_code` (URL/code style login)
 - `external` (provider/SDK handles auth)
 - `none` (no login required)
+
+### CLI login (Claude Code and Copilot)
+
+The Anthropic and Copilot providers can import credentials from their official CLIs, so users never paste a token by hand. `login` launches the CLI, waits for credentials to appear, and caches them for subsequent requests.
+
+```rust,no_run
+use scoville::{Client, LoginOptions};
+
+# async fn example(client: Client) -> scoville::Result<()> {
+let mut options = LoginOptions::default();
+options.interactive = true; // inherit stdin so the user can answer CLI prompts
+options.extra.insert("timeout_ms".into(), serde_json::json!(180_000));
+
+// Spawns `claude auth login`, then imports ~/.claude/.credentials.json
+client.login("anthropic", options.clone()).await?;
+// Spawns `copilot login`, then exchanges the GitHub token for a Copilot session token
+client.login("copilot", options).await?;
+# Ok(()) }
+```
+
+Credential sources are checked in order; the first hit wins:
+
+| Provider | Sources |
+|---|---|
+| Anthropic | configured API key → `ANTHROPIC_AUTH_TOKEN` → cached OAuth → `CLAUDE_CODE_OAUTH_TOKEN` → `~/.claude/.credentials.json` (or `CLAUDE_CONFIG_DIR` / `CLAUDE_CODE_CREDENTIALS_PATH`) → macOS Keychain |
+| Copilot | `COPILOT_GITHUB_TOKEN` → `GH_TOKEN` → `GITHUB_TOKEN` → cached token → `~/.copilot/config.json` (or `COPILOT_HOME`) → `~/.config/github-copilot/{apps,hosts}.json` → macOS Keychain / `secret-tool` → `gh auth token` |
+
+Set `spawn: false` in `LoginOptions::extra` to skip launching the CLI and import only credentials the user already has — useful for headless harnesses. Other supported keys: `login_args`, `email`, `sso`, `device_code`, `web_flow`, `console`, `host`, `poll_interval_ms`.
+
+Expiry is handled for you: expired Claude OAuth tokens are refreshed automatically when a refresh token is available, and Anthropic reports `AuthState::Expired` (rather than failing silently) when they cannot be. Copilot session tokens are short-lived, so they are re-exchanged on demand instead of ever surfacing as expired.
+
+`logout` clears the cached credential and signs the CLI out where a CLI is installed.
 
 ## Harness Snapshot
 

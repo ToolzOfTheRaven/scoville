@@ -1,4 +1,8 @@
 use crate::{
+    cli_auth::{
+        CliCredential, CliLoginSettings, env_var, find_executable, home_dir, nested_string,
+        read_json_file, run_cli_command, run_cli_stdout, wait_for_credentials,
+    },
     error::{Error, Result},
     provider::{
         AuthProvider, AuthState, AuthStatus, InferenceProvider, LoginAction, LoginOptions,
@@ -7,10 +11,22 @@ use crate::{
     types::{ChatRequest, ChatResponse, FinishReason, Message, ModelInfo, Role, Usage},
 };
 use async_trait::async_trait;
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 use url::Url;
+
+/// Default Claude Code OAuth token refresh endpoint.
+const CLAUDE_OAUTH_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
+/// Public Anthropic OAuth client id used by Claude Code CLI logins.
+const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+/// Beta headers required when using a Claude subscription OAuth token.
+const CLAUDE_OAUTH_BETAS: &str = "claude-code-20250219,oauth-2025-04-20";
 
 /// Configuration for the Anthropic Messages API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,6 +36,12 @@ pub struct AnthropicConfig {
     pub default_model: String,
     pub api_version: String,
     pub auth_hint: Option<String>,
+    /// Path to the `claude` CLI binary used for CLI-driven login.
+    #[serde(default)]
+    pub cli_path: Option<PathBuf>,
+    /// Override path for Claude Code's `.credentials.json` file.
+    #[serde(default)]
+    pub credentials_path: Option<PathBuf>,
 }
 
 impl Default for AnthropicConfig {
@@ -30,8 +52,10 @@ impl Default for AnthropicConfig {
             default_model: "claude-sonnet-4-5".to_owned(),
             api_version: "2023-06-01".to_owned(),
             auth_hint: Some(
-                "Set ANTHROPIC_API_KEY or pass AnthropicConfig::with_api_key(...)".to_owned(),
+                "Set ANTHROPIC_API_KEY, or sign in with `claude auth login` / client.login(\"anthropic\", LoginOptions { interactive: true, .. })".to_owned(),
             ),
+            cli_path: std::env::var_os("CLAUDE_CLI_PATH").map(PathBuf::from),
+            credentials_path: None,
         }
     }
 }
@@ -49,13 +73,34 @@ impl AnthropicConfig {
         self.default_model = model.into();
         self
     }
+    pub fn with_cli_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.cli_path = Some(path.into());
+        self
+    }
+    pub fn with_credentials_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.credentials_path = Some(path.into());
+        self
+    }
 }
 
 /// Anthropic provider (Messages API).
+///
+/// Supports both API keys (`ANTHROPIC_API_KEY`) and Claude subscription OAuth
+/// credentials imported from the Claude Code CLI (`claude auth login`,
+/// `~/.claude/.credentials.json`, `CLAUDE_CODE_OAUTH_TOKEN`).
 #[derive(Debug, Clone)]
 pub struct AnthropicProvider {
     config: AnthropicConfig,
     http: reqwest::Client,
+    /// Credentials imported by [`AuthProvider::login`] (shared across clones).
+    runtime: Arc<RwLock<Option<CliCredential>>>,
+}
+
+#[derive(Debug, Clone)]
+enum AnthropicAuth {
+    ApiKey(String),
+    GatewayToken(String),
+    OAuth(CliCredential),
 }
 
 impl AnthropicProvider {
@@ -63,11 +108,19 @@ impl AnthropicProvider {
         let http = reqwest::Client::builder()
             .user_agent("scoville/0.1")
             .build()?;
-        Ok(Self { config, http })
+        Ok(Self {
+            config,
+            http,
+            runtime: Arc::new(RwLock::new(None)),
+        })
     }
 
     pub fn from_env() -> Result<Self> {
         Self::new(AnthropicConfig::default())
+    }
+
+    pub fn config(&self) -> &AnthropicConfig {
+        &self.config
     }
 
     fn endpoint(&self, path: &str) -> Result<Url> {
@@ -75,22 +128,257 @@ impl AnthropicProvider {
         Ok(Url::parse(&format!("{base}{path}"))?)
     }
 
+    fn cached_credential(&self) -> Option<CliCredential> {
+        let guard = self.runtime.read().ok()?;
+        let cred = guard.clone()?;
+        (!cred.is_expired()).then_some(cred)
+    }
+
+    fn set_runtime_credential(&self, cred: Option<CliCredential>) {
+        if let Ok(mut guard) = self.runtime.write() {
+            *guard = cred;
+        }
+    }
+
+    fn resolve_auth(&self) -> Result<AnthropicAuth> {
+        if let Some(key) = self
+            .config
+            .api_key
+            .as_ref()
+            .filter(|k| !k.trim().is_empty())
+        {
+            return Ok(AnthropicAuth::ApiKey(key.clone()));
+        }
+        if let Some(token) = env_var("ANTHROPIC_AUTH_TOKEN") {
+            return Ok(AnthropicAuth::GatewayToken(token));
+        }
+        if let Some(cred) = self.cached_credential() {
+            return Ok(AnthropicAuth::OAuth(cred));
+        }
+        if let Some(token) = env_var("CLAUDE_CODE_OAUTH_TOKEN") {
+            return Ok(AnthropicAuth::OAuth(CliCredential::new(
+                token,
+                "CLAUDE_CODE_OAUTH_TOKEN",
+            )));
+        }
+        if let Some(cred) = self.discover_file_credential() {
+            if cred.is_expired() {
+                return Err(Error::Auth(format!(
+                    "Claude Code OAuth credentials from '{}' are expired; run `claude auth login` or call client.login(\"anthropic\", ...)",
+                    cred.source
+                )));
+            }
+            self.set_runtime_credential(Some(cred.clone()));
+            return Ok(AnthropicAuth::OAuth(cred));
+        }
+        Err(Error::Auth(
+            "no Anthropic credentials found (set ANTHROPIC_API_KEY or sign in via `claude auth login` / client.login(\"anthropic\", ...))".to_owned(),
+        ))
+    }
+
+    /// Ensure a valid credential is available for HTTP requests (including refresh).
+    async fn ensure_auth(&self) -> Result<()> {
+        match self.resolve_auth() {
+            Ok(AnthropicAuth::OAuth(_)) => {
+                if self.cached_credential().is_none()
+                    && let Some(cred) = self.discover_credential().await
+                {
+                    self.set_runtime_credential(Some(cred));
+                }
+                let _ = self.resolve_auth()?;
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+            Err(err) => {
+                if let Some(cred) = self.discover_credential().await {
+                    if cred.is_expired() {
+                        return Err(Error::Auth(format!(
+                            "Claude Code OAuth credentials from '{}' are expired; run `claude auth login`",
+                            cred.source
+                        )));
+                    }
+                    self.set_runtime_credential(Some(cred));
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    fn credential_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Some(path) = &self.config.credentials_path {
+            paths.push(path.clone());
+        }
+        if let Some(path) = env_var("CLAUDE_CODE_CREDENTIALS_PATH") {
+            paths.push(PathBuf::from(path));
+        }
+        let base = env_var("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| home_dir().map(|h| h.join(".claude")));
+        if let Some(dir) = base {
+            paths.push(dir.join(".credentials.json"));
+        }
+        paths
+    }
+
+    fn parse_claude_credentials(value: &serde_json::Value, source: &str) -> Option<CliCredential> {
+        let oauth = value.get("claudeAiOauth")?.as_object()?;
+        let token = oauth
+            .get("accessToken")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let mut cred = CliCredential::new(token, source);
+        if let Some(refresh) = oauth
+            .get("refreshToken")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            cred = cred.with_refresh_token(refresh);
+        }
+        if let Some(expires) = oauth.get("expiresAt").and_then(|v| v.as_u64()) {
+            cred = cred.with_expiry_ms(expires);
+        }
+        if let Some(user) = oauth
+            .get("subscriptionType")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            cred = cred.with_user(user);
+        } else if let Some(email) = nested_string(value, &["oauthAccount", "emailAddress"]) {
+            cred = cred.with_user(email);
+        }
+        Some(cred)
+    }
+
+    /// Best-effort synchronous discovery from env vars and the credentials file.
+    fn discover_file_credential(&self) -> Option<CliCredential> {
+        if let Some(token) = env_var("CLAUDE_CODE_OAUTH_TOKEN") {
+            return Some(CliCredential::new(token, "CLAUDE_CODE_OAUTH_TOKEN"));
+        }
+        for path in self.credential_paths() {
+            if let Some(value) = read_json_file(&path)
+                && let Some(cred) =
+                    Self::parse_claude_credentials(&value, &format!("file:{}", path.display()))
+            {
+                return Some(cred);
+            }
+        }
+        None
+    }
+
+    /// Discover OAuth credentials from env, credentials file, or macOS Keychain.
+    async fn discover_credential(&self) -> Option<CliCredential> {
+        if let Some(cred) = self.cached_credential() {
+            return Some(cred);
+        }
+        let mut cred = self.discover_file_credential();
+        if cred.is_none() && cfg!(target_os = "macos") {
+            cred = self.keychain_credential().await;
+        }
+        let mut cred = cred?;
+
+        if cred.is_expired() {
+            if let Some(refreshed) = self.refresh_oauth_credential(&cred).await {
+                cred = refreshed;
+            } else if let Some(keychain_cred) = self.keychain_credential().await {
+                // macOS keychain may hold a fresher token than the plaintext file.
+                cred = keychain_cred;
+            }
+        }
+        Some(cred)
+    }
+
+    async fn keychain_credential(&self) -> Option<CliCredential> {
+        let blob = run_cli_stdout(
+            "security",
+            &[
+                "find-generic-password",
+                "-s",
+                "Claude Code-credentials",
+                "-w",
+            ],
+            Duration::from_secs(2),
+        )
+        .await
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())?;
+        Self::parse_claude_credentials(&blob, "macOS Keychain")
+    }
+
+    async fn refresh_oauth_credential(&self, cred: &CliCredential) -> Option<CliCredential> {
+        let refresh_token = cred.refresh_token.as_ref()?;
+        let url = env_var("SCOVILLE_CLAUDE_TOKEN_URL")
+            .unwrap_or_else(|| CLAUDE_OAUTH_TOKEN_URL.to_owned());
+        let resp = self
+            .http
+            .post(url)
+            .header("anthropic-beta", CLAUDE_OAUTH_BETAS)
+            .json(&serde_json::json!({
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": CLAUDE_OAUTH_CLIENT_ID,
+            }))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: serde_json::Value = resp.json().await.ok()?;
+        let token = body.get("access_token")?.as_str()?.to_owned();
+        let mut refreshed = CliCredential::new(token, format!("{} (refreshed)", cred.source))
+            .with_user(cred.user.clone().unwrap_or_default());
+        if refreshed.user.as_deref() == Some("") {
+            refreshed.user = None;
+        }
+        if let Some(refresh) = body.get("refresh_token").and_then(|v| v.as_str()) {
+            refreshed = refreshed.with_refresh_token(refresh);
+        }
+        if let Some(expires_in) = body.get("expires_in").and_then(|v| v.as_u64()) {
+            refreshed = refreshed.with_expiry_secs(crate::cli_auth::now_ms() / 1000 + expires_in);
+        }
+        Some(refreshed)
+    }
+
     fn headers(&self) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let key = self.config.api_key.as_ref().ok_or_else(|| {
-            Error::Auth("missing Anthropic API key (set ANTHROPIC_API_KEY)".to_owned())
-        })?;
-        headers.insert(
-            "x-api-key",
-            HeaderValue::from_str(key)
-                .map_err(|e| Error::Config(format!("invalid Anthropic API key: {e}")))?,
-        );
         headers.insert(
             "anthropic-version",
             HeaderValue::from_str(&self.config.api_version)
                 .map_err(|e| Error::Config(format!("invalid anthropic-version header: {e}")))?,
         );
+        match self.resolve_auth()? {
+            AnthropicAuth::ApiKey(key) => {
+                headers.insert(
+                    "x-api-key",
+                    HeaderValue::from_str(&key)
+                        .map_err(|e| Error::Config(format!("invalid Anthropic API key: {e}")))?,
+                );
+            }
+            AnthropicAuth::GatewayToken(token) => {
+                let value = HeaderValue::from_str(&format!("Bearer {token}"))
+                    .map_err(|e| Error::Config(format!("invalid auth token header: {e}")))?;
+                headers.insert(AUTHORIZATION, value);
+            }
+            AnthropicAuth::OAuth(cred) => {
+                let value = HeaderValue::from_str(&format!("Bearer {}", cred.token))
+                    .map_err(|e| Error::Config(format!("invalid OAuth token header: {e}")))?;
+                headers.insert(AUTHORIZATION, value);
+                headers.insert(
+                    "anthropic-beta",
+                    HeaderValue::from_static(CLAUDE_OAUTH_BETAS),
+                );
+                // Anthropic requires Claude Code client identity headers on OAuth requests.
+                headers.insert(
+                    "user-agent",
+                    HeaderValue::from_static("claude-cli/2.1.0 (external, cli)"),
+                );
+                headers.insert("x-app", HeaderValue::from_static("cli"));
+            }
+        }
         Ok(headers)
     }
 
@@ -349,7 +637,12 @@ impl InferenceProvider for AnthropicProvider {
         ProviderInfo {
             id: self.id().to_owned(),
             display_name: self.display_name().to_owned(),
-            capabilities: vec!["chat".into(), "tools".into(), "streaming".into()],
+            capabilities: vec![
+                "chat".into(),
+                "tools".into(),
+                "streaming".into(),
+                "cli_login".into(),
+            ],
             requires_auth: true,
             auth_hint: self.config.auth_hint.clone(),
             base_url: Some(self.config.base_url.clone()),
@@ -363,7 +656,11 @@ impl InferenceProvider for AnthropicProvider {
             Ok(u) => u,
             Err(_) => return Ok(vec![default_model_info(&self.config.default_model)]),
         };
-        let resp = match self.http.get(url).headers(self.headers()?).send().await {
+        let headers = match self.ensure_auth().await.and_then(|_| self.headers()) {
+            Ok(h) => h,
+            Err(_) => return Ok(vec![default_model_info(&self.config.default_model)]),
+        };
+        let resp = match self.http.get(url).headers(headers).send().await {
             Ok(r) => r,
             Err(_) => return Ok(vec![default_model_info(&self.config.default_model)]),
         };
@@ -405,6 +702,7 @@ impl InferenceProvider for AnthropicProvider {
     }
 
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
+        self.ensure_auth().await?;
         let body = self.build_chat_body(&request);
         let url = self.endpoint("/v1/messages")?;
         let resp = self
@@ -424,6 +722,7 @@ impl InferenceProvider for AnthropicProvider {
 
     #[cfg(feature = "streaming")]
     async fn chat_stream(&self, request: ChatRequest) -> Result<crate::streaming::EventStream> {
+        self.ensure_auth().await?;
         let mut body = self.build_chat_body(&request);
         body["stream"] = serde_json::json!(true);
         self.stream_response(body).await
@@ -433,30 +732,179 @@ impl InferenceProvider for AnthropicProvider {
 #[async_trait]
 impl AuthProvider for AnthropicProvider {
     async fn auth_status(&self) -> Result<AuthStatus> {
-        let (state, message) = if self.config.api_key.is_some() {
+        let mut details = BTreeMap::new();
+        let cli = find_executable(
+            self.config.cli_path.clone(),
+            Some("CLAUDE_CLI_PATH"),
+            &["claude"],
+        );
+        details.insert("cli_available".to_owned(), serde_json::json!(cli.is_some()));
+
+        let (state, message, user) = if self
+            .config
+            .api_key
+            .as_ref()
+            .is_some_and(|k| !k.trim().is_empty())
+        {
+            details.insert("auth_method".to_owned(), serde_json::json!("api_key"));
             (
                 AuthState::LoggedIn,
                 Some("ANTHROPIC_API_KEY is configured".to_owned()),
+                None,
+            )
+        } else if env_var("ANTHROPIC_AUTH_TOKEN").is_some() {
+            details.insert("auth_method".to_owned(), serde_json::json!("gateway_token"));
+            details.insert(
+                "credential_source".to_owned(),
+                serde_json::json!("ANTHROPIC_AUTH_TOKEN"),
+            );
+            (
+                AuthState::LoggedIn,
+                Some("ANTHROPIC_AUTH_TOKEN is configured".to_owned()),
+                None,
             )
         } else {
-            (
-                AuthState::LoggedOut,
-                Some("ANTHROPIC_API_KEY is not set".to_owned()),
-            )
+            let cred = match self.resolve_auth() {
+                Ok(AnthropicAuth::OAuth(cred)) => Some(cred),
+                _ => None,
+            };
+            let cred = match cred {
+                Some(cred) if !cred.is_expired() => Some(cred),
+                _ => self.discover_credential().await,
+            };
+            match cred {
+                Some(cred) if !cred.is_expired() => {
+                    details.insert("auth_method".to_owned(), serde_json::json!("oauth"));
+                    details.insert(
+                        "credential_source".to_owned(),
+                        serde_json::json!(cred.source.clone()),
+                    );
+                    self.set_runtime_credential(Some(cred.clone()));
+                    (
+                        AuthState::LoggedIn,
+                        Some(format!("Claude subscription OAuth credentials imported from {}", cred.source)),
+                        cred.user,
+                    )
+                }
+                Some(cred) => {
+                    details.insert("auth_method".to_owned(), serde_json::json!("oauth"));
+                    details.insert(
+                        "credential_source".to_owned(),
+                        serde_json::json!(cred.source.clone()),
+                    );
+                    (
+                        AuthState::Expired,
+                        Some(format!(
+                            "Claude Code OAuth credentials from {} expired; run `claude auth login` or call client.login(\"anthropic\", LoginOptions {{ interactive: true, .. }})",
+                            cred.source
+                        )),
+                        cred.user,
+                    )
+                }
+                None => (
+                    AuthState::LoggedOut,
+                    Some("No Anthropic credentials. Set ANTHROPIC_API_KEY or sign in via `claude auth login` / client.login(\"anthropic\", LoginOptions { interactive: true, .. })".to_owned()),
+                    None,
+                ),
+            }
         };
+
         Ok(AuthStatus {
             provider: "anthropic".to_owned(),
             state,
-            user: None,
+            user,
             message,
-            details: BTreeMap::new(),
+            details,
         })
     }
 
-    async fn login(&self, _options: LoginOptions) -> Result<LoginAction> {
-        Ok(LoginAction::Instruction {
-            message: "Set the ANTHROPIC_API_KEY environment variable, or construct AnthropicProvider with AnthropicConfig::default().with_api_key(...).".to_owned(),
+    async fn login(&self, options: LoginOptions) -> Result<LoginAction> {
+        let settings = CliLoginSettings::from_options(&options, Duration::from_secs(180));
+        let deadline = tokio::time::Instant::now() + settings.login_timeout;
+
+        if settings.spawn {
+            let Some(bin) = find_executable(
+                self.config.cli_path.clone(),
+                Some("CLAUDE_CLI_PATH"),
+                &["claude"],
+            ) else {
+                return Ok(LoginAction::Instruction {
+                    message: "Install Claude Code CLI (`claude`), run `claude auth login`, then call client.login(\"anthropic\", ...) to import credentials. Alternatively set ANTHROPIC_API_KEY.".to_owned(),
+                });
+            };
+            let mut args = vec!["auth".to_owned(), "login".to_owned()];
+            args.extend(settings.extra_args.iter().cloned());
+            let output =
+                run_cli_command(&bin, &args, settings.interactive, settings.login_timeout).await?;
+            if !output.success() {
+                let suffix = if output.combined().is_empty() {
+                    String::new()
+                } else {
+                    format!("\n{}", output.combined())
+                };
+                return Err(Error::Auth(format!(
+                    "`claude auth login` exited with {:?}{suffix}",
+                    output.status
+                )));
+            }
+        }
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(LoginAction::Instruction {
+                message: "CLI login finished but credentials were not found; verify `claude auth status` and try again.".to_owned(),
+            });
+        }
+        match wait_for_credentials(settings.poll_interval, remaining, || async {
+            self.discover_credential().await
         })
+        .await
+        {
+            Ok(cred) => {
+                let source = cred.source.clone();
+                let account = cred.user.clone();
+                self.set_runtime_credential(Some(cred));
+                let as_user = account
+                    .map(|user| format!(" as {user}"))
+                    .unwrap_or_default();
+                Ok(LoginAction::External {
+                    message: format!(
+                        "Signed in via Claude Code CLI{as_user}; credentials imported from {source}."
+                    ),
+                })
+            }
+            Err(_) => Ok(LoginAction::Instruction {
+                message: "CLI login did not produce credentials before the timeout; check `claude auth status` or set ANTHROPIC_API_KEY.".to_owned(),
+            }),
+        }
+    }
+
+    async fn logout(&self) -> Result<()> {
+        self.set_runtime_credential(None);
+        if let Some(bin) = find_executable(
+            self.config.cli_path.clone(),
+            Some("CLAUDE_CLI_PATH"),
+            &["claude"],
+        ) {
+            let output = run_cli_command(
+                &bin,
+                &["auth".to_owned(), "logout".to_owned()],
+                false,
+                Duration::from_secs(15),
+            )
+            .await?;
+            if !output.success() {
+                return Err(Error::Auth(format!(
+                    "`claude auth logout` failed: {}",
+                    output.combined()
+                )));
+            }
+            Ok(())
+        } else {
+            Err(Error::Unsupported(
+                "Claude Code CLI not found; clear ~/.claude/.credentials.json or ANTHROPIC_API_KEY manually".to_owned(),
+            ))
+        }
     }
 }
 
@@ -616,4 +1064,165 @@ fn parse_anthropic_response(raw: serde_json::Value) -> Result<ChatResponse> {
         },
         raw: Some(raw),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli_auth::now_ms;
+    use serde_json::json;
+
+    #[test]
+    fn parses_full_claude_credentials_file() {
+        let value = json!({
+            "claudeAiOauth": {
+                "accessToken": "sk-ant-oat01-token",
+                "refreshToken": "sk-ant-ort01-refresh",
+                "expiresAt": 4_102_444_800_000_u64,
+                "scopes": ["user:inference"],
+                "subscriptionType": "max"
+            }
+        });
+        let cred =
+            AnthropicProvider::parse_claude_credentials(&value, "file:test").expect("credential");
+        assert_eq!(cred.token, "sk-ant-oat01-token");
+        assert_eq!(cred.refresh_token.as_deref(), Some("sk-ant-ort01-refresh"));
+        assert_eq!(cred.expires_at_ms, Some(4_102_444_800_000));
+        assert_eq!(cred.user.as_deref(), Some("max"));
+        assert!(!cred.is_expired());
+    }
+
+    #[test]
+    fn falls_back_to_oauth_account_email_for_user() {
+        let value = json!({
+            "claudeAiOauth": {"accessToken": "sk-ant-oat01-token"},
+            "oauthAccount": {"emailAddress": "mike@example.com"}
+        });
+        let cred =
+            AnthropicProvider::parse_claude_credentials(&value, "file:test").expect("credential");
+        assert_eq!(cred.user.as_deref(), Some("mike@example.com"));
+        assert!(cred.refresh_token.is_none());
+        assert!(cred.expires_at_ms.is_none());
+    }
+
+    #[test]
+    fn subscription_type_wins_over_account_email() {
+        let value = json!({
+            "claudeAiOauth": {"accessToken": "t", "subscriptionType": "pro"},
+            "oauthAccount": {"emailAddress": "mike@example.com"}
+        });
+        let cred =
+            AnthropicProvider::parse_claude_credentials(&value, "file:test").expect("credential");
+        assert_eq!(cred.user.as_deref(), Some("pro"));
+    }
+
+    #[test]
+    fn rejects_credentials_without_a_usable_access_token() {
+        // Missing block entirely.
+        assert!(AnthropicProvider::parse_claude_credentials(&json!({}), "file:test").is_none());
+        // Block present but no token.
+        assert!(
+            AnthropicProvider::parse_claude_credentials(
+                &json!({"claudeAiOauth": {"refreshToken": "r"}}),
+                "file:test"
+            )
+            .is_none()
+        );
+        // Blank token must not be accepted.
+        assert!(
+            AnthropicProvider::parse_claude_credentials(
+                &json!({"claudeAiOauth": {"accessToken": "   "}}),
+                "file:test"
+            )
+            .is_none()
+        );
+        // Non-string token must not be accepted.
+        assert!(
+            AnthropicProvider::parse_claude_credentials(
+                &json!({"claudeAiOauth": {"accessToken": 42}}),
+                "file:test"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn trims_whitespace_around_access_token() {
+        let value = json!({"claudeAiOauth": {"accessToken": "  sk-ant-oat01-token  "}});
+        let cred =
+            AnthropicProvider::parse_claude_credentials(&value, "file:test").expect("credential");
+        assert_eq!(cred.token, "sk-ant-oat01-token");
+    }
+
+    #[test]
+    fn expired_credentials_are_detected_with_skew() {
+        let past = CliCredential::new("t", "file:test").with_expiry_ms(now_ms().saturating_sub(1));
+        assert!(past.is_expired());
+        // A token expiring in 30s is already treated as expired (60s skew).
+        let soon = CliCredential::new("t", "file:test").with_expiry_secs(now_ms() / 1000 + 30);
+        assert!(soon.is_expired());
+        let later = CliCredential::new("t", "file:test").with_expiry_secs(now_ms() / 1000 + 3600);
+        assert!(!later.is_expired());
+    }
+
+    #[test]
+    fn credentials_path_prefers_explicit_override() {
+        let provider = AnthropicProvider::new(
+            AnthropicConfig::default().with_credentials_path("/tmp/explicit-creds.json"),
+        )
+        .expect("provider");
+        let paths = provider.credential_paths();
+        assert_eq!(
+            paths.first().map(|p| p.display().to_string()),
+            Some("/tmp/explicit-creds.json".to_owned())
+        );
+    }
+
+    #[test]
+    fn api_key_takes_precedence_over_other_credentials() {
+        let provider =
+            AnthropicProvider::new(AnthropicConfig::default().with_api_key("sk-ant-api01-key"))
+                .expect("provider");
+        match provider.resolve_auth().expect("auth") {
+            AnthropicAuth::ApiKey(key) => assert_eq!(key, "sk-ant-api01-key"),
+            other => panic!("expected api key, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn oauth_headers_carry_claude_code_identity() {
+        let provider = AnthropicProvider::new(AnthropicConfig::default()).expect("provider");
+        provider.set_runtime_credential(Some(
+            CliCredential::new("sk-ant-oat01-token", "file:test").with_user("max"),
+        ));
+        let headers = provider.headers().expect("headers");
+        assert_eq!(
+            headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()),
+            Some("Bearer sk-ant-oat01-token")
+        );
+        assert_eq!(
+            headers.get("anthropic-beta").and_then(|v| v.to_str().ok()),
+            Some(CLAUDE_OAUTH_BETAS)
+        );
+        assert_eq!(
+            headers.get("x-app").and_then(|v| v.to_str().ok()),
+            Some("cli")
+        );
+        // OAuth requests must not carry the x-api-key header.
+        assert!(headers.get("x-api-key").is_none());
+    }
+
+    #[test]
+    fn api_key_headers_use_x_api_key_only() {
+        let provider =
+            AnthropicProvider::new(AnthropicConfig::default().with_api_key("sk-ant-api01-key"))
+                .expect("provider");
+        let headers = provider.headers().expect("headers");
+        assert_eq!(
+            headers.get("x-api-key").and_then(|v| v.to_str().ok()),
+            Some("sk-ant-api01-key")
+        );
+        assert!(headers.get(AUTHORIZATION).is_none());
+        assert!(headers.get("anthropic-beta").is_none());
+    }
 }

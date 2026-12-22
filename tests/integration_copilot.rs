@@ -113,8 +113,10 @@ async fn native_copilot_adapter_drives_client() {
 
 #[tokio::test]
 async fn external_copilot_provider_reports_native_adapter_wiring() {
+    // Pin the mode explicitly: CopilotConfig::default() is CLI mode, so relying
+    // on the default here would silently stop testing the external path.
     let provider = CopilotProvider::new(
-        CopilotConfig::default().with_cli_path("/nonexistent/scoville-copilot-cli"),
+        CopilotConfig::external().with_cli_path("/nonexistent/scoville-copilot-cli"),
     )
     .expect("provider");
 

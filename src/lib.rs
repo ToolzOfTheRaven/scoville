@@ -49,6 +49,7 @@
 //! - Copilot native mode is intentionally exposed as an adapter hook because Copilot's
 //!   official/runtime protocol is JSON-RPC and best handled by a dedicated SDK.
 
+pub mod cli_auth;
 pub mod client;
 pub mod error;
 pub mod provider;

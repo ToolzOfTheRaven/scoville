@@ -26,23 +26,22 @@ impl Client {
 
     /// Create a client preloaded with common providers from environment/config.
     ///
-    /// - `anthropic`: uses `ANTHROPIC_API_KEY` when present
+    /// - `anthropic`: always registered (uses `ANTHROPIC_API_KEY` or Claude Code CLI credentials)
     /// - `openrouter`: uses `OPENROUTER_API_KEY` when present
-    /// - `copilot`: external/CLI-hint mode by default
+    /// - `copilot`: always registered in CLI mode (`copilot login` / `COPILOT_GITHUB_TOKEN`)
     #[cfg(feature = "native-providers")]
     pub fn from_env() -> Result<Self> {
         let mut client = Self::new();
-        // Anthropic
-        if std::env::var("ANTHROPIC_API_KEY").is_ok() {
-            let p = crate::providers::AnthropicProvider::from_env()?;
-            client.register_auth_provider(p);
-        }
+        // Anthropic is always registered so auth_status/login hooks are available
+        // even before the user signs in with `claude auth login`.
+        let anthropic = crate::providers::AnthropicProvider::from_env()?;
+        client.register_auth_provider(anthropic);
         // OpenRouter
         if std::env::var("OPENROUTER_API_KEY").is_ok() {
             let p = crate::providers::OpenRouterProvider::from_env()?;
             client.register_auth_provider(p);
         }
-        // Copilot is always useful to expose (it can report status/hints).
+        // Copilot CLI mode reports status and can import CLI credentials on login.
         let copilot = crate::providers::CopilotProvider::from_env()?;
         client.register_auth_provider(copilot);
         Ok(client)
