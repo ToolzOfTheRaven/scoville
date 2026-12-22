@@ -64,14 +64,7 @@ pub trait InferenceProvider: Send + Sync {
     ///
     /// The default implementation reports that streaming is unsupported.
     #[cfg(feature = "streaming")]
-    async fn chat_stream(
-        &self,
-        _request: ChatRequest,
-    ) -> Result<
-        std::pin::Pin<
-            Box<dyn futures_core::Stream<Item = Result<crate::types::StreamEvent>> + Send>,
-        >,
-    > {
+    async fn chat_stream(&self, _request: ChatRequest) -> Result<crate::streaming::EventStream> {
         Err(crate::error::Error::Unsupported(format!(
             "provider '{}' does not support streaming",
             self.id()

@@ -51,6 +51,10 @@ pub enum Error {
     #[error("stream error: {0}")]
     Stream(String),
 
+    /// A readiness/wait operation exceeded its deadline.
+    #[error("timeout: {0}")]
+    Timeout(String),
+
     /// Catch-all error.
     #[error("{0}")]
     Other(String),

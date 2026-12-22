@@ -8,6 +8,8 @@ use crate::{
     types::{ChatRequest, ChatResponse, ModelInfo},
 };
 use async_trait::async_trait;
+#[cfg(feature = "streaming")]
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -138,6 +140,25 @@ impl InferenceProvider for OpenRouterProvider {
         let mut resp = self.inner.chat(request).await?;
         resp.provider = "openrouter".to_owned();
         Ok(resp)
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn chat_stream(&self, request: ChatRequest) -> Result<crate::streaming::EventStream> {
+        if self.config.api_key.is_none() {
+            return Err(Error::Auth(
+                "missing OpenRouter API key (set OPENROUTER_API_KEY)".to_owned(),
+            ));
+        }
+        let stream = self.inner.chat_stream(request).await?;
+        Ok(Box::pin(stream.map(|event| {
+            event.map(|event| match event {
+                crate::types::StreamEvent::Done { mut response } => {
+                    response.provider = "openrouter".to_owned();
+                    crate::types::StreamEvent::Done { response }
+                }
+                other => other,
+            })
+        })))
     }
 }
 

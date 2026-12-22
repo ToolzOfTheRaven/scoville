@@ -51,24 +51,24 @@ async fn spawn_raw_server(
             }
             buf.extend_from_slice(&chunk[..n]);
 
-            if header_end.is_none() {
-                if let Some(pos) = find_header_end(&buf) {
-                    header_end = Some(pos);
-                    let headers_text = String::from_utf8_lossy(&buf[..pos]);
-                    for line in headers_text.lines() {
-                        if let Some((name, value)) = line.split_once(':') {
-                            if name.eq_ignore_ascii_case("content-length") {
-                                content_length = value.trim().parse().unwrap_or(0);
-                            }
-                        }
+            if header_end.is_none()
+                && let Some(pos) = find_header_end(&buf)
+            {
+                header_end = Some(pos);
+                let headers_text = String::from_utf8_lossy(&buf[..pos]);
+                for line in headers_text.lines() {
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse().unwrap_or(0);
                     }
                 }
             }
 
-            if let Some(pos) = header_end {
-                if buf.len().saturating_sub(pos + 4) >= content_length {
-                    break;
-                }
+            if let Some(pos) = header_end
+                && buf.len().saturating_sub(pos + 4) >= content_length
+            {
+                break;
             }
         }
 
@@ -96,7 +96,7 @@ async fn spawn_raw_server(
         };
         let response = format!(
             "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            response_body.as_bytes().len(),
+            response_body.len(),
             response_body
         );
         socket

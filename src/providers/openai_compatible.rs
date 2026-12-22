@@ -167,24 +167,204 @@ impl OpenAiCompatibleProvider {
             })
     }
 
-    pub async fn auth_status(&self) -> Result<AuthStatus> {
-        let (state, message) = if self.config.api_key.is_some() {
-            (AuthState::LoggedIn, Some("API key configured".to_owned()))
-        } else if self.config.auth_hint.is_some() {
-            (AuthState::Unknown, self.config.auth_hint.clone())
-        } else {
-            (
-                AuthState::NotRequired,
-                Some("No API key configured".to_owned()),
-            )
-        };
-        Ok(AuthStatus {
-            provider: self.config.id.clone(),
-            state,
-            user: None,
-            message,
-            details: BTreeMap::new(),
-        })
+    fn build_chat_body(&self, request: &ChatRequest) -> Result<serde_json::Value> {
+        let model = self.resolve_model(request)?;
+        let mut body = serde_json::json!({
+            "model": model,
+            "messages": request.messages.iter().map(message_to_openai).collect::<Vec<_>>(),
+        });
+        if let Some(t) = request.temperature {
+            body["temperature"] = serde_json::json!(t);
+        }
+        if let Some(p) = request.top_p {
+            body["top_p"] = serde_json::json!(p);
+        }
+        if let Some(max) = request.max_tokens {
+            body["max_tokens"] = serde_json::json!(max);
+        }
+        if !request.stop.is_empty() {
+            body["stop"] = serde_json::json!(request.stop);
+        }
+        if !request.tools.is_empty() {
+            body["tools"] = serde_json::json!(
+                request
+                    .tools
+                    .iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "type": "function",
+                            "function": {
+                                "name": t.name,
+                                "description": t.description,
+                                "parameters": t.parameters,
+                            }
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+        if let Some(tc) = &request.tool_choice {
+            body["tool_choice"] = tool_choice_to_openai(tc);
+        }
+        // Passthrough extras (provider-specific).
+        if let Some(obj) = body.as_object_mut() {
+            for (k, v) in &request.extra {
+                obj.entry(k.clone()).or_insert(v.clone());
+            }
+        }
+        Ok(body)
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn stream_response(
+        &self,
+        body: serde_json::Value,
+    ) -> Result<crate::streaming::EventStream> {
+        let url = self.endpoint("/v1/chat/completions")?;
+        let mut headers = self.headers()?;
+        headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static("text/event-stream"),
+        );
+
+        let resp = self
+            .http
+            .post(url)
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let raw: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+            return Err(openai_error(&self.config.id, status.as_u16(), &raw));
+        }
+
+        let provider = self.config.id.clone();
+        let fallback_model = self.config.default_model.clone();
+        let events = crate::streaming::sse_events(resp.bytes_stream());
+
+        Ok(Box::pin(async_stream::try_stream! {
+            use futures_util::StreamExt;
+            let mut events = Box::pin(events);
+            let mut text = String::new();
+            let mut tool_calls: Vec<crate::types::ToolCall> = Vec::new();
+            let mut usage = Usage::default();
+            let mut finish_reason = None;
+            let mut model = fallback_model.unwrap_or_else(|| "unknown".to_owned());
+            let mut last_raw: Option<serde_json::Value> = None;
+
+            while let Some(event) = events.next().await {
+                let event = event?;
+                let data = event.data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    continue;
+                }
+                let chunk: serde_json::Value = match serde_json::from_str(data) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        yield crate::types::StreamEvent::Error {
+                            message: format!("invalid SSE payload: {e}"),
+                        };
+                        return;
+                    }
+                };
+                if let Some(err) = chunk.get("error") {
+                    let message = err
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .or_else(|| err.as_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| err.to_string());
+                    yield crate::types::StreamEvent::Error { message };
+                    return;
+                }
+                last_raw = Some(chunk.clone());
+                if let Some(m) = chunk.get("model").and_then(|v| v.as_str()) {
+                    model = m.to_owned();
+                }
+                if let Some(u) = chunk.get("usage") {
+                    usage = parse_usage(Some(u));
+                    yield crate::types::StreamEvent::Metadata { value: u.clone() };
+                }
+                if let Some(choice) = chunk
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.first())
+                {
+                    if let Some(delta) = choice.get("delta") {
+                        if let Some(content) = delta.get("content").and_then(|v| v.as_str())
+                            && !content.is_empty() {
+                                text.push_str(content);
+                                yield crate::types::StreamEvent::TextDelta {
+                                    delta: content.to_owned(),
+                                };
+                            }
+                        if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                            for tc in tcs {
+                                let index = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                let id = tc.get("id").and_then(|v| v.as_str()).map(|s| s.to_owned());
+                                let name = tc
+                                    .get("function")
+                                    .and_then(|f| f.get("name"))
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_owned());
+                                let arguments_delta = tc
+                                    .get("function")
+                                    .and_then(|f| f.get("arguments"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_owned();
+
+                                if let (Some(id), Some(name)) = (&id, &name) {
+                                    if tool_calls.len() <= index {
+                                        tool_calls.resize_with(index + 1, || crate::types::ToolCall {
+                                            id: String::new(),
+                                            name: String::new(),
+                                            arguments: String::new(),
+                                        });
+                                    }
+                                    tool_calls[index].id = id.clone();
+                                    tool_calls[index].name = name.clone();
+                                }
+                                if !arguments_delta.is_empty() {
+                                    if tool_calls.len() <= index {
+                                        tool_calls.resize_with(index + 1, || crate::types::ToolCall {
+                                            id: String::new(),
+                                            name: String::new(),
+                                            arguments: String::new(),
+                                        });
+                                    }
+                                    tool_calls[index].arguments.push_str(&arguments_delta);
+                                }
+                                yield crate::types::StreamEvent::ToolCallDelta {
+                                    index,
+                                    id,
+                                    name,
+                                    arguments_delta,
+                                };
+                            }
+                        }
+                    }
+                    if let Some(reason) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+                        finish_reason = Some(parse_finish_reason(reason));
+                    }
+                }
+            }
+
+            let mut message = Message::assistant(text);
+            message.tool_calls = tool_calls;
+            yield crate::types::StreamEvent::Done {
+                response: ChatResponse {
+                    provider: provider.clone(),
+                    model,
+                    message,
+                    finish_reason,
+                    usage,
+                    raw: last_raw,
+                },
+            };
+        }))
     }
 }
 
@@ -305,52 +485,8 @@ impl InferenceProvider for OpenAiCompatibleProvider {
     }
 
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
-        let model = self.resolve_model(&request)?;
+        let body = self.build_chat_body(&request)?;
         let url = self.endpoint("/v1/chat/completions")?;
-
-        let mut body = serde_json::json!({
-            "model": model,
-            "messages": request.messages.iter().map(message_to_openai).collect::<Vec<_>>(),
-        });
-        if let Some(t) = request.temperature {
-            body["temperature"] = serde_json::json!(t);
-        }
-        if let Some(p) = request.top_p {
-            body["top_p"] = serde_json::json!(p);
-        }
-        if let Some(max) = request.max_tokens {
-            body["max_tokens"] = serde_json::json!(max);
-        }
-        if !request.stop.is_empty() {
-            body["stop"] = serde_json::json!(request.stop);
-        }
-        if !request.tools.is_empty() {
-            body["tools"] = serde_json::json!(
-                request
-                    .tools
-                    .iter()
-                    .map(|t| {
-                        serde_json::json!({
-                            "type": "function",
-                            "function": {
-                                "name": t.name,
-                                "description": t.description,
-                                "parameters": t.parameters,
-                            }
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            );
-        }
-        if let Some(tc) = &request.tool_choice {
-            body["tool_choice"] = tool_choice_to_openai(tc);
-        }
-        // Passthrough extras (provider-specific).
-        if let Some(obj) = body.as_object_mut() {
-            for (k, v) in &request.extra {
-                obj.entry(k.clone()).or_insert(v.clone());
-            }
-        }
 
         let resp = self
             .http
@@ -362,16 +498,17 @@ impl InferenceProvider for OpenAiCompatibleProvider {
         let status = resp.status();
         let raw: serde_json::Value = resp.json().await?;
         if !status.is_success() {
-            let msg = raw
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(|m| m.as_str())
-                .unwrap_or(&raw.to_string())
-                .to_owned();
-            return Err(Error::provider(&self.config.id, status.as_u16(), msg));
+            return Err(openai_error(&self.config.id, status.as_u16(), &raw));
         }
 
         parse_openai_chat_response(&self.config.id, raw)
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn chat_stream(&self, request: ChatRequest) -> Result<crate::streaming::EventStream> {
+        let mut body = self.build_chat_body(&request)?;
+        body["stream"] = serde_json::json!(true);
+        self.stream_response(body).await
     }
 }
 
@@ -417,6 +554,47 @@ fn tool_choice_to_openai(tc: &crate::types::ToolChoice) -> serde_json::Value {
             serde_json::json!({"type":"function","function":{"name": name}})
         }
     }
+}
+
+fn openai_error(provider: &str, status: u16, raw: &serde_json::Value) -> Error {
+    let msg = raw
+        .get("error")
+        .and_then(|e| {
+            e.get("message")
+                .and_then(|m| m.as_str())
+                .or_else(|| e.as_str())
+        })
+        .unwrap_or(&raw.to_string())
+        .to_owned();
+    Error::provider(provider, status, msg)
+}
+
+fn parse_finish_reason(s: &str) -> FinishReason {
+    match s {
+        "stop" => FinishReason::Stop,
+        "length" => FinishReason::Length,
+        "tool_calls" => FinishReason::ToolCalls,
+        "content_filter" => FinishReason::ContentFilter,
+        _ => FinishReason::Unknown,
+    }
+}
+
+fn parse_usage(u: Option<&serde_json::Value>) -> Usage {
+    u.map(|u| Usage {
+        prompt_tokens: u
+            .get("prompt_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32),
+        completion_tokens: u
+            .get("completion_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32),
+        total_tokens: u
+            .get("total_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32),
+    })
+    .unwrap_or_default()
 }
 
 fn parse_openai_chat_response(provider: &str, raw: serde_json::Value) -> Result<ChatResponse> {
@@ -474,31 +652,9 @@ fn parse_openai_chat_response(provider: &str, raw: serde_json::Value) -> Result<
     let finish_reason = choice
         .get("finish_reason")
         .and_then(|v| v.as_str())
-        .map(|s| match s {
-            "stop" => FinishReason::Stop,
-            "length" => FinishReason::Length,
-            "tool_calls" => FinishReason::ToolCalls,
-            "content_filter" => FinishReason::ContentFilter,
-            _ => FinishReason::Unknown,
-        });
+        .map(parse_finish_reason);
 
-    let usage = raw
-        .get("usage")
-        .map(|u| Usage {
-            prompt_tokens: u
-                .get("prompt_tokens")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32),
-            completion_tokens: u
-                .get("completion_tokens")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32),
-            total_tokens: u
-                .get("total_tokens")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32),
-        })
-        .unwrap_or_default();
+    let usage = parse_usage(raw.get("usage"));
 
     Ok(ChatResponse {
         provider: provider.to_owned(),

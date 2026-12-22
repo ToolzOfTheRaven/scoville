@@ -77,6 +77,13 @@ impl Client {
         self
     }
 
+    /// Register a local inference server from a [`crate::providers::LocalProfile`].
+    #[cfg(feature = "local")]
+    pub fn register_local(&mut self, profile: crate::providers::LocalProfile) -> Result<&mut Self> {
+        self.register_provider(profile.into_provider()?);
+        Ok(self)
+    }
+
     /// Set the default provider id.
     pub fn set_default_provider(&mut self, id: impl Into<String>) -> Result<&mut Self> {
         let id = id.into();
@@ -136,6 +143,18 @@ impl Client {
     /// Send a chat request to a provider (or default).
     pub async fn chat(&self, provider: Option<&str>, request: ChatRequest) -> Result<ChatResponse> {
         self.provider_or_default(provider)?.chat(request).await
+    }
+
+    /// Stream a chat request to a provider (or default) as unified stream events.
+    #[cfg(feature = "streaming")]
+    pub async fn chat_stream(
+        &self,
+        provider: Option<&str>,
+        request: ChatRequest,
+    ) -> Result<crate::streaming::EventStream> {
+        self.provider_or_default(provider)?
+            .chat_stream(request)
+            .await
     }
 
     /// Query auth status for a provider that supports it.

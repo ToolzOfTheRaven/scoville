@@ -8,6 +8,8 @@ use crate::{
     types::{ChatRequest, ChatResponse, ModelInfo},
 };
 use async_trait::async_trait;
+#[cfg(feature = "streaming")]
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -112,6 +114,18 @@ impl CopilotProvider {
         &self.config
     }
 
+    fn external_error() -> Error {
+        Error::Unsupported(
+            "CopilotProvider is configured as External. Use CopilotConfig::openai_compatible(...) for a proxy endpoint, or implement InferenceProvider using the `copilot-sdk` crate for native JSON-RPC Copilot sessions.".to_owned(),
+        )
+    }
+
+    #[cfg(feature = "copilot")]
+    fn cli_available(&self) -> bool {
+        crate::providers::copilot_native::detect_copilot_cli(self.config.cli_path.clone()).is_some()
+    }
+
+    #[cfg(not(feature = "copilot"))]
     fn cli_available(&self) -> bool {
         let bin = self
             .config
@@ -176,9 +190,24 @@ impl InferenceProvider for CopilotProvider {
             resp.provider = "copilot".to_owned();
             return Ok(resp);
         }
-        Err(Error::Unsupported(
-            "CopilotProvider is configured as External. Use CopilotConfig::openai_compatible(...) for a proxy endpoint, or implement InferenceProvider using the `copilot-sdk` crate for native JSON-RPC Copilot sessions.".to_owned(),
-        ))
+        Err(Self::external_error())
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn chat_stream(&self, request: ChatRequest) -> Result<crate::streaming::EventStream> {
+        let Some(inner) = &self.inner else {
+            return Err(Self::external_error());
+        };
+        let stream = inner.chat_stream(request).await?;
+        Ok(Box::pin(stream.map(|event| {
+            event.map(|event| match event {
+                crate::types::StreamEvent::Done { mut response } => {
+                    response.provider = "copilot".to_owned();
+                    crate::types::StreamEvent::Done { response }
+                }
+                other => other,
+            })
+        })))
     }
 }
 
@@ -195,6 +224,17 @@ impl AuthProvider for CopilotProvider {
                 CopilotMode::External => "external",
             }),
         );
+        #[cfg(feature = "copilot")]
+        {
+            let cli =
+                crate::providers::copilot_native::copilot_cli_version(self.config.cli_path.clone())
+                    .await;
+            details.insert("cli_version".to_owned(), serde_json::json!(cli.version));
+            details.insert(
+                "native_adapter_available".to_owned(),
+                serde_json::json!(true),
+            );
+        }
 
         let (state, message) = match &self.config.mode {
             CopilotMode::OpenAiCompatible(cfg) => {
@@ -237,7 +277,11 @@ impl AuthProvider for CopilotProvider {
                 message: "Configure your Copilot proxy credentials, or use the GitHub Copilot CLI/SDK login flow for native mode.".to_owned(),
             }),
             CopilotMode::External => Ok(LoginAction::Instruction {
-                message: "For native Copilot: install GitHub Copilot CLI, ensure `copilot` is in PATH (or set COPILOT_CLI_PATH), then authenticate via the Copilot CLI/SDK flow. For a harness-friendly drop-in, configure CopilotConfig::openai_compatible(base_url, api_key).".to_owned(),
+                message: if cfg!(feature = "copilot") {
+                    "For native Copilot: install GitHub Copilot CLI, ensure `copilot` is in PATH (or set COPILOT_CLI_PATH), then authenticate via `copilot auth` or your copilot-sdk session. Implement CopilotSessionAdapter and call register_copilot_adapter(...) to wire a native SDK. For a drop-in HTTP proxy, configure CopilotConfig::openai_compatible(base_url, api_key).".to_owned()
+                } else {
+                    "For native Copilot: install GitHub Copilot CLI, ensure `copilot` is in PATH (or set COPILOT_CLI_PATH), then authenticate via the Copilot CLI/SDK flow. For a harness-friendly drop-in, configure CopilotConfig::openai_compatible(base_url, api_key).".to_owned()
+                },
             }),
         }
     }

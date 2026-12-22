@@ -1,9 +1,22 @@
 pub mod anthropic;
 pub mod copilot;
+#[cfg(feature = "copilot")]
+pub mod copilot_native;
+#[cfg(feature = "local")]
+pub mod local;
 pub mod openai_compatible;
 pub mod openrouter;
 
 pub use anthropic::{AnthropicConfig, AnthropicProvider};
 pub use copilot::{CopilotConfig, CopilotMode, CopilotProvider};
+#[cfg(feature = "copilot")]
+pub use copilot_native::{
+    CopilotCliStatus, CopilotNativeProvider, CopilotSessionAdapter, copilot_cli_version,
+    detect_copilot_cli, register_copilot_adapter,
+};
+#[cfg(feature = "local")]
+pub use local::{
+    LocalBackend, LocalHealth, LocalProfile, discover_local_backends, discover_local_ready,
+};
 pub use openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 pub use openrouter::{OpenRouterConfig, OpenRouterProvider};

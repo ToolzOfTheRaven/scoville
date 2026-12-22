@@ -100,6 +100,240 @@ impl AnthropicProvider {
             .clone()
             .unwrap_or_else(|| self.config.default_model.clone())
     }
+
+    fn build_chat_body(&self, request: &ChatRequest) -> serde_json::Value {
+        let model = self.resolve_model(request);
+        let (system, messages) = split_system_messages(&request.messages);
+        let mut body = serde_json::json!({
+            "model": model,
+            "messages": messages,
+            "max_tokens": request.max_tokens.unwrap_or(1024),
+        });
+        if let Some(system) = system {
+            body["system"] = serde_json::json!(system);
+        }
+        if let Some(t) = request.temperature {
+            body["temperature"] = serde_json::json!(t);
+        }
+        if let Some(p) = request.top_p {
+            body["top_p"] = serde_json::json!(p);
+        }
+        if !request.stop.is_empty() {
+            body["stop_sequences"] = serde_json::json!(request.stop);
+        }
+        if !request.tools.is_empty() {
+            body["tools"] = serde_json::json!(
+                request
+                    .tools
+                    .iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "name": t.name,
+                            "description": t.description,
+                            "input_schema": t.parameters,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+        if let Some(tc) = &request.tool_choice {
+            body["tool_choice"] = match tc {
+                crate::types::ToolChoice::Auto => serde_json::json!({"type":"auto"}),
+                crate::types::ToolChoice::None => serde_json::json!({"type":"none"}),
+                crate::types::ToolChoice::Required => serde_json::json!({"type":"any"}),
+                crate::types::ToolChoice::Named(name) => {
+                    serde_json::json!({"type":"tool","name":name})
+                }
+            };
+        }
+        if let Some(obj) = body.as_object_mut() {
+            for (k, v) in &request.extra {
+                obj.entry(k.clone()).or_insert(v.clone());
+            }
+        }
+        body
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn stream_response(
+        &self,
+        body: serde_json::Value,
+    ) -> Result<crate::streaming::EventStream> {
+        let url = self.endpoint("/v1/messages")?;
+        let mut headers = self.headers()?;
+        headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static("text/event-stream"),
+        );
+        let resp = self
+            .http
+            .post(url)
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let raw: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+            return Err(anthropic_error(status.as_u16(), &raw));
+        }
+
+        let fallback_model = self.config.default_model.clone();
+        let events = crate::streaming::sse_events(resp.bytes_stream());
+
+        Ok(Box::pin(async_stream::try_stream! {
+            use futures_util::StreamExt;
+            use std::collections::BTreeMap;
+
+            let mut events = Box::pin(events);
+            let mut model = Some(fallback_model);
+            let mut text = String::new();
+            let mut tool_calls: BTreeMap<usize, crate::types::ToolCall> = BTreeMap::new();
+            let mut input_tokens: Option<u32> = None;
+            let mut output_tokens: Option<u32> = None;
+            let mut finish_reason = None;
+            let mut last_raw: Option<serde_json::Value> = None;
+
+            while let Some(event) = events.next().await {
+                let event = event?;
+                if event.data.trim().is_empty() {
+                    continue;
+                }
+                let payload: serde_json::Value = match serde_json::from_str(&event.data) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        yield crate::types::StreamEvent::Error {
+                            message: format!("invalid SSE payload: {e}"),
+                        };
+                        return;
+                    }
+                };
+                last_raw = Some(payload.clone());
+
+                let event_type = event
+                    .event
+                    .as_deref()
+                    .or_else(|| payload.get("type").and_then(|v| v.as_str()))
+                    .unwrap_or("");
+
+                if event_type == "error" || payload.get("error").is_some() {
+                    let message = error_message(&payload)
+                        .unwrap_or("unknown Anthropic stream error")
+                        .to_owned();
+                    yield crate::types::StreamEvent::Error { message };
+                    return;
+                }
+
+                match event_type {
+                    "message_start" => {
+                        if let Some(msg) = payload.get("message") {
+                            if let Some(m) = msg.get("model").and_then(|v| v.as_str()) {
+                                model = Some(m.to_owned());
+                            }
+                            if let Some(u) = msg.get("usage") {
+                                input_tokens = u.get("input_tokens").and_then(|v| v.as_u64()).map(|v| v as u32);
+                                output_tokens = u.get("output_tokens").and_then(|v| v.as_u64()).map(|v| v as u32);
+                                yield crate::types::StreamEvent::Metadata { value: u.clone() };
+                            }
+                        }
+                    }
+                    "content_block_start" => {
+                        let index = payload.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        if let Some(block) = payload.get("content_block")
+                            && block.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
+                                let id = block.get("id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                                let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                                tool_calls.insert(index, crate::types::ToolCall {
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                    arguments: String::new(),
+                                });
+                                yield crate::types::StreamEvent::ToolCallDelta {
+                                    index,
+                                    id: Some(id),
+                                    name: Some(name),
+                                    arguments_delta: String::new(),
+                                };
+                            }
+                    }
+                    "content_block_delta" => {
+                        if let Some(delta) = payload.get("delta") {
+                            match delta.get("type").and_then(|v| v.as_str()) {
+                                Some("text_delta") => {
+                                    if let Some(s) = delta.get("text").and_then(|v| v.as_str())
+                                        && !s.is_empty() {
+                                            text.push_str(s);
+                                            yield crate::types::StreamEvent::TextDelta { delta: s.to_owned() };
+                                        }
+                                }
+                                Some("input_json_delta") => {
+                                    let index = payload.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                    if let Some(partial) = delta.get("partial_json").and_then(|v| v.as_str())
+                                        && !partial.is_empty() {
+                                            tool_calls
+                                                .entry(index)
+                                                .or_insert_with(|| crate::types::ToolCall {
+                                                    id: String::new(),
+                                                    name: String::new(),
+                                                    arguments: String::new(),
+                                                })
+                                                .arguments
+                                                .push_str(partial);
+                                            yield crate::types::StreamEvent::ToolCallDelta {
+                                                index,
+                                                id: None,
+                                                name: None,
+                                                arguments_delta: partial.to_owned(),
+                                            };
+                                        }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    "message_delta" => {
+                        if let Some(d) = payload.get("delta")
+                            && let Some(reason) = d.get("stop_reason").and_then(|v| v.as_str()) {
+                                finish_reason = Some(match reason {
+                                    "end_turn" | "stop_sequence" => crate::types::FinishReason::Stop,
+                                    "max_tokens" => crate::types::FinishReason::Length,
+                                    "tool_use" => crate::types::FinishReason::ToolCalls,
+                                    _ => crate::types::FinishReason::Unknown,
+                                });
+                            }
+                        if let Some(u) = payload.get("usage") {
+                            if let Some(v) = u.get("output_tokens").and_then(|v| v.as_u64()) {
+                                output_tokens = Some(v as u32);
+                            }
+                            yield crate::types::StreamEvent::Metadata { value: u.clone() };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let usage = Usage {
+                prompt_tokens: input_tokens,
+                completion_tokens: output_tokens,
+                total_tokens: match (input_tokens, output_tokens) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    _ => None,
+                },
+            };
+            let mut message = Message::assistant(text);
+            message.tool_calls = tool_calls.into_values().collect();
+            yield crate::types::StreamEvent::Done {
+                response: ChatResponse {
+                    provider: "anthropic".to_owned(),
+                    model: model.unwrap_or_else(|| "unknown".to_owned()),
+                    message,
+                    finish_reason,
+                    usage,
+                    raw: last_raw,
+                },
+            };
+        }))
+    }
 }
 
 #[async_trait]
@@ -171,56 +405,7 @@ impl InferenceProvider for AnthropicProvider {
     }
 
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
-        let model = self.resolve_model(&request);
-        let (system, messages) = split_system_messages(&request.messages);
-        let mut body = serde_json::json!({
-            "model": model,
-            "messages": messages,
-            "max_tokens": request.max_tokens.unwrap_or(1024),
-        });
-        if let Some(system) = system {
-            body["system"] = serde_json::json!(system);
-        }
-        if let Some(t) = request.temperature {
-            body["temperature"] = serde_json::json!(t);
-        }
-        if let Some(p) = request.top_p {
-            body["top_p"] = serde_json::json!(p);
-        }
-        if !request.stop.is_empty() {
-            body["stop_sequences"] = serde_json::json!(request.stop);
-        }
-        if !request.tools.is_empty() {
-            body["tools"] = serde_json::json!(
-                request
-                    .tools
-                    .iter()
-                    .map(|t| {
-                        serde_json::json!({
-                            "name": t.name,
-                            "description": t.description,
-                            "input_schema": t.parameters,
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            );
-        }
-        if let Some(tc) = &request.tool_choice {
-            body["tool_choice"] = match tc {
-                crate::types::ToolChoice::Auto => serde_json::json!({"type":"auto"}),
-                crate::types::ToolChoice::None => serde_json::json!({"type":"none"}),
-                crate::types::ToolChoice::Required => serde_json::json!({"type":"any"}),
-                crate::types::ToolChoice::Named(name) => {
-                    serde_json::json!({"type":"tool","name":name})
-                }
-            };
-        }
-        if let Some(obj) = body.as_object_mut() {
-            for (k, v) in &request.extra {
-                obj.entry(k.clone()).or_insert(v.clone());
-            }
-        }
-
+        let body = self.build_chat_body(&request);
         let url = self.endpoint("/v1/messages")?;
         let resp = self
             .http
@@ -232,15 +417,16 @@ impl InferenceProvider for AnthropicProvider {
         let status = resp.status();
         let raw: serde_json::Value = resp.json().await?;
         if !status.is_success() {
-            let msg = raw
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(|m| m.as_str())
-                .unwrap_or(&raw.to_string())
-                .to_owned();
-            return Err(Error::provider("anthropic", status.as_u16(), msg));
+            return Err(anthropic_error(status.as_u16(), &raw));
         }
         parse_anthropic_response(raw)
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn chat_stream(&self, request: ChatRequest) -> Result<crate::streaming::EventStream> {
+        let mut body = self.build_chat_body(&request);
+        body["stream"] = serde_json::json!(true);
+        self.stream_response(body).await
     }
 }
 
@@ -272,6 +458,21 @@ impl AuthProvider for AnthropicProvider {
             message: "Set the ANTHROPIC_API_KEY environment variable, or construct AnthropicProvider with AnthropicConfig::default().with_api_key(...).".to_owned(),
         })
     }
+}
+
+fn error_message(raw: &serde_json::Value) -> Option<&str> {
+    raw.get("error").and_then(|e| {
+        e.get("message")
+            .and_then(|m| m.as_str())
+            .or_else(|| e.as_str())
+    })
+}
+
+fn anthropic_error(status: u16, raw: &serde_json::Value) -> Error {
+    let msg = error_message(raw)
+        .map(str::to_owned)
+        .unwrap_or_else(|| raw.to_string());
+    Error::provider("anthropic", status, msg)
 }
 
 fn default_model_info(id: &str) -> ModelInfo {

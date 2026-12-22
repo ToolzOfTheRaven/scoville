@@ -32,6 +32,14 @@
 //! # Ok(()) }
 //! ```
 //!
+//! ## Optional features
+//!
+//! - `streaming`: SSE streaming via `Client::chat_stream` and the `streaming` module.
+//! - `local`: local backend profiles, health checks, readiness waiting, and discovery.
+//! - `copilot`: Copilot CLI detection and `providers::CopilotSessionAdapter` wiring
+//!   for native `copilot-sdk` integrations.
+//! - `full`: enables all available features.
+//!
 //! ## Design notes
 //!
 //! - The crate exposes a provider trait ([`provider::InferenceProvider`]) so you can
@@ -46,6 +54,8 @@ pub mod error;
 pub mod provider;
 #[cfg(feature = "native-providers")]
 pub mod providers;
+#[cfg(feature = "streaming")]
+pub mod streaming;
 pub mod types;
 
 pub use client::{Client, HarnessSnapshot};
@@ -53,6 +63,8 @@ pub use error::{Error, Result};
 pub use provider::{
     AuthProvider, AuthState, AuthStatus, InferenceProvider, LoginAction, LoginOptions, ProviderInfo,
 };
+#[cfg(feature = "streaming")]
+pub use streaming::{EventStream, SseDecoder, SseEvent, sse_events};
 pub use types::{
     ChatRequest, ChatResponse, Content, ContentPart, FinishReason, Message, ModelCapability,
     ModelInfo, ResponseFormat, Role, StreamEvent, ToolCall, ToolChoice, ToolDefinition, Usage,

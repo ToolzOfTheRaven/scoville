@@ -66,11 +66,16 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 | Feature | Default | Description |
 |---|---:|---|
-| `native-providers` | ✅ | Built-in HTTP providers (OpenAI-compatible, Anthropic, OpenRouter, Copilot config helpers). |
-| `streaming` | ❌ | Enables streaming-related dependencies/types plumbing for future/provider-specific stream implementations. |
-| `local` | ❌ | Convenience feature for local OpenAI-compatible setups. |
-| `copilot` | ❌ | Placeholder feature for Copilot integration wiring. |
-| `full` | ❌ | Enables available feature set (`native-providers`, `streaming`, `copilot`). |
+| `native-providers` | ✅ | Built-in HTTP providers (OpenAI-compatible, Anthropic, OpenRouter, Copilot proxy). |
+| `streaming` | ❌ | SSE streaming (`Client::chat_stream`, SSE decoder, streaming for OpenAI-compatible + Anthropic + OpenRouter + Copilot proxy). |
+| `local` | ❌ | Local backend profiles, health checks, readiness waiting, and localhost discovery (`LocalProfile`, `LocalBackend`, `discover_local_backends`). |
+| `copilot` | ❌ | Native Copilot CLI detection and `CopilotSessionAdapter` wiring for `copilot-sdk` integrations. |
+| `full` | ❌ | Enables everything (`native-providers`, `streaming`, `local`, `copilot`). |
+
+```toml
+[dependencies]
+scoville = { version = "0.1", features = ["full"] }
+```
 
 ## Quick Start
 
@@ -205,6 +210,100 @@ client.register_auth_provider(copilot_proxy);
 
 > **Note:** Native GitHub Copilot integrations typically use a JSON-RPC runtime/SDK. Scoville keeps the common API stable and lets you plug in a native adapter by implementing `InferenceProvider`.
 
+## Streaming (`streaming`)
+
+Enable the `streaming` feature for SSE streaming across OpenAI-compatible providers (including local servers, OpenRouter, and Copilot proxy) and Anthropic's Messages API. All providers emit the same [`StreamEvent`] enum: `TextDelta`, `ToolCallDelta`, `Metadata`, `Done`, and `Error`.
+
+```rust,no_run
+use futures_util::StreamExt;
+use scoville::{Client, StreamEvent, types::{ChatRequest, Message}};
+
+# async fn example(client: Client) -> scoville::Result<()> {
+let mut stream = client
+    .chat_stream(Some("anthropic"), ChatRequest::new(vec![Message::user("Hi")]))
+    .await?;
+
+while let Some(event) = stream.next().await {
+    match event? {
+        StreamEvent::TextDelta { delta } => print!("{delta}"),
+        StreamEvent::Done { response } => println!("\n[{}]", response.usage.total_tokens.unwrap_or(0)),
+        StreamEvent::Error { message } => eprintln!("stream error: {message}"),
+        _ => {}
+    }
+}
+# Ok(()) }
+```
+
+The `streaming` module also exports `SseDecoder`, `SseEvent`, and `sse_events` if you need to consume SSE streams directly.
+
+## Local Backends (`local`)
+
+Enable the `local` feature for ready-to-use profiles for llama.cpp, Strata, Ollama, LM Studio, and vLLM, plus health checks and discovery.
+
+```rust,no_run
+use scoville::{
+    Client,
+    providers::{LocalBackend, LocalProfile, discover_local_ready},
+    types::{ChatRequest, Message},
+};
+use std::time::Duration;
+
+# async fn example() -> scoville::Result<()> {
+let profile = LocalProfile::new(LocalBackend::LlamaCpp)
+    .with_base_url("http://127.0.0.1:8080/v1")
+    .with_default_model("local-model");
+
+// Wait until the server is healthy (or call `health_check()` for a single probe).
+profile.wait_until_ready(Duration::from_secs(10)).await?;
+
+let mut client = Client::new();
+client.register_local(profile)?;
+
+let response = client
+    .chat(Some("llamacpp"), ChatRequest::new(vec![Message::user("Hello")]))
+    .await?;
+println!("{}", response.text());
+
+// Or discover which known local backends are currently healthy.
+let ready = discover_local_ready().await;
+println!("ready local backends: {}", ready.len());
+# Ok(()) }
+```
+
+## Native Copilot Adapter (`copilot`)
+
+Enable the `copilot` feature for Copilot CLI detection (`detect_copilot_cli`, `copilot_cli_version`) and a clean integration point for native JSON-RPC `copilot-sdk` sessions. Implement `CopilotSessionAdapter` around your SDK session and register it; Scoville handles the rest of the unified client surface.
+
+```rust,no_run
+use async_trait::async_trait;
+use scoville::{
+    Result,
+    providers::{CopilotSessionAdapter, register_copilot_adapter},
+    types::{ChatRequest, ChatResponse, FinishReason, Message, Usage},
+};
+
+struct MyCopilotSdkSession;
+
+#[async_trait]
+impl CopilotSessionAdapter for MyCopilotSdkSession {
+    async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
+        // Forward `request` to your copilot-sdk session here.
+        Ok(ChatResponse {
+            provider: "copilot".to_owned(),
+            model: "copilot-native".to_owned(),
+            message: Message::assistant("native copilot reply"),
+            finish_reason: Some(FinishReason::Stop),
+            usage: Usage::default(),
+            raw: None,
+        })
+    }
+}
+
+# fn example(client: &mut scoville::Client) {
+register_copilot_adapter(client, MyCopilotSdkSession);
+# }
+```
+
 ## Auth & Login Flow
 
 Scoville exposes auth information in a provider-agnostic way so harnesses can render settings/login UI consistently.
@@ -309,10 +408,11 @@ client.register_provider(MyProvider);
 
 Scoville is intentionally small and modular:
 
-- `types` — unified request/response/model/auth data structures
+- `types` — unified request/response/model/auth/stream-event data structures
 - `provider` — core traits (`InferenceProvider`, `AuthProvider`)
-- `providers::*` — built-in provider adapters and request/response mapping
-- `client` — provider registry, routing, and harness snapshot helpers
+- `providers::*` — built-in provider adapters, local profiles, and native Copilot adapter wiring
+- `streaming` — SSE decoder and shared streaming primitives (`streaming` feature)
+- `client` — provider registry, routing, streaming, and harness snapshot helpers
 - `error` — typed error surface
 
 This keeps the core API stable while allowing provider-specific implementations (including SDK-based adapters) to evolve independently.
@@ -321,15 +421,16 @@ This keeps the core API stable while allowing provider-specific implementations 
 
 - **HTTP-first built-ins:** built-in providers use direct HTTP APIs for predictable behavior and low dependency overhead.
 - **Provider-specific passthrough:** use `ChatRequest.extra` for backend-specific fields when needed.
-- **Copilot native mode:** exposed as an adapter/proxy path because the native runtime is JSON-RPC-oriented.
-- **Streaming:** stream event types are defined; built-in streaming transport implementations can be added incrementally per provider.
+- **Copilot native mode:** exposed as a proxy path plus a `CopilotSessionAdapter` bridge (`copilot` feature) because the native runtime is JSON-RPC-oriented.
+- **Streaming:** SSE streaming is implemented for built-in HTTP providers (`streaming` feature) and unified through `StreamEvent`; custom providers can implement `InferenceProvider::chat_stream`.
 
 ## Development
 
 ### Run tests
 
 ```bash
-cargo test
+cargo test                 # default features
+cargo test --all-features  # streaming, local, and copilot integration tests
 ```
 
 ### Format
@@ -348,11 +449,12 @@ cargo run --example basic
 
 Scoville currently focuses on a clean, practical core:
 
-- unified chat requests/responses
+- unified chat requests/responses and SSE streaming
 - provider registry and routing
 - model listing
 - auth status/login primitives
-- local + cloud provider adapters
+- local backend profiles, health checks, and discovery
+- local + cloud provider adapters and native Copilot adapter wiring
 
 Contributions and adapters for additional providers/SDKs are welcome.
 
