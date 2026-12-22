@@ -93,6 +93,11 @@
 pub mod cli_auth;
 pub mod client;
 pub mod error;
+/// Browser OAuth (PKCE) for subscription providers. It needs the HTTP client
+/// and the PKCE primitives, so it rides behind `native-providers` like the
+/// providers that use it.
+#[cfg(feature = "native-providers")]
+pub mod oauth;
 pub mod provider;
 #[cfg(feature = "native-providers")]
 pub mod providers;

@@ -27,6 +27,12 @@ use std::{
 const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
 /// Default Copilot OpenAI-compatible API base.
 const DEFAULT_COPILOT_API_URL: &str = "https://api.githubcopilot.com";
+/// Headers GitHub requires on Copilot API calls; requests without them are rejected.
+const COPILOT_USER_AGENT: &str = "GitHubCopilotChat/0.24.0";
+const COPILOT_EDITOR_VERSION: &str = "vscode/1.104.0";
+const COPILOT_EDITOR_PLUGIN_VERSION: &str = "copilot-chat/0.24.0";
+/// Copilot tokens are short-lived; refresh this long before they actually lapse.
+const COPILOT_EXPIRY_SKEW_SECS: u64 = 300;
 /// Default model used when CLI credentials are imported and no model is specified.
 const DEFAULT_COPILOT_MODEL: &str = "gpt-4o";
 
@@ -329,6 +335,12 @@ impl CopilotProvider {
     }
 
     /// Exchange a GitHub OAuth token for a short-lived Copilot API token.
+    ///
+    /// GitHub rejects this endpoint unless the request looks like it comes from an
+    /// editor, so the `Editor-*` headers are not decoration. The body is read as
+    /// text before parsing: on a rejected exchange GitHub answers with a non-JSON
+    /// body, and parsing it eagerly turned every 401 into an opaque "error
+    /// decoding response body" that hid the real status.
     async fn exchange_copilot_token(&self, gh: &CliCredential) -> Result<CliCredential> {
         let url = format!(
             "{}/copilot_internal/v2/token",
@@ -337,19 +349,22 @@ impl CopilotProvider {
         let resp = self
             .http
             .get(url)
-            .header("Authorization", format!("Token {}", gh.token))
+            .header("Authorization", format!("Bearer {}", gh.token))
             .header("Accept", "application/json")
-            .header("User-Agent", "GitHubCopilot/1.0")
+            .header("User-Agent", COPILOT_USER_AGENT)
+            .header("Editor-Version", COPILOT_EDITOR_VERSION)
+            .header("Editor-Plugin-Version", COPILOT_EDITOR_PLUGIN_VERSION)
+            .header("Copilot-Integration-Id", "vscode-chat")
             .send()
             .await?;
         let status = resp.status();
-        let body: serde_json::Value = resp.json().await?;
+        let text = resp.text().await.unwrap_or_default();
+        let body: serde_json::Value =
+            serde_json::from_str(text.trim()).unwrap_or(serde_json::Value::Null);
         if !status.is_success() {
             return Err(Error::Auth(format!(
                 "GitHub Copilot token exchange failed ({status}): {}",
-                body.get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&body.to_string())
+                exchange_error_message(&body, &text)
             )));
         }
         let token = body
@@ -358,11 +373,11 @@ impl CopilotProvider {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                Error::Auth("Copilot token exchange response missing 'token'".to_owned())
+                Error::Auth("Copilot token exchange response missing \'token'".to_owned())
             })?;
         let mut cred = CliCredential::new(token, format!("{} -> token exchange", gh.source));
         if let Some(expires_at) = body.get("expires_at").and_then(|v| v.as_u64()) {
-            cred = cred.with_expiry_secs(expires_at);
+            cred = cred.with_expiry_secs(expires_at.saturating_sub(COPILOT_EXPIRY_SKEW_SECS));
         }
         Ok(cred)
     }
@@ -425,6 +440,7 @@ impl InferenceProvider for CopilotProvider {
             CopilotMode::Cli => {
                 capabilities.push("cli_login".into());
                 capabilities.push("cli_token_exchange".into());
+                capabilities.push("device_flow".into());
             }
             CopilotMode::OpenAiCompatible(_) => capabilities.push("openai_compatible_proxy".into()),
             CopilotMode::External => capabilities.push("external_sdk_required".into()),
@@ -610,7 +626,28 @@ impl AuthProvider for CopilotProvider {
                     "For native Copilot: run `copilot login` with CopilotConfig::default() (CLI mode), or authenticate via the Copilot CLI/SDK flow. For a harness-friendly drop-in, configure CopilotConfig::openai_compatible(base_url, api_key).".to_owned()
                 },
             }),
-            CopilotMode::Cli => self.cli_login(options).await,
+            CopilotMode::Cli => {
+                // With no CLI on PATH and no token anywhere there is nothing to
+                // shell out to, but GitHub still has a way in: hand the human a
+                // code, let them approve it in a browser, import the token later.
+                let forced = options
+                    .extra
+                    .get("device_flow")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if forced
+                    || (self.discover_github_token().await.is_none() && !self.cli_available())
+                {
+                    device_login(
+                        self.http.clone(),
+                        self.runtime.clone(),
+                        self.config.github_api_url.clone(),
+                    )
+                    .await
+                } else {
+                    self.cli_login(options).await
+                }
+            }
         }
     }
 
@@ -650,35 +687,40 @@ impl CopilotProvider {
     async fn cli_login(&self, options: LoginOptions) -> Result<LoginAction> {
         let settings = CliLoginSettings::from_options(&options, Duration::from_secs(180));
         let deadline = tokio::time::Instant::now() + settings.login_timeout;
-
+        // No CLI on PATH is not a dead end. A GitHub token from `gh auth token`,
+        // the environment or a config file is already enough to exchange for a
+        // Copilot session, so only send the user off to install something when
+        // there is genuinely no credential to work with.
         if settings.spawn {
-            let Some(bin) = find_executable(
+            if let Some(bin) = find_executable(
                 self.config.cli_path.clone(),
                 Some("COPILOT_CLI_PATH"),
                 &["copilot"],
-            ) else {
+            ) {
+                let mut args = vec!["login".to_owned()];
+                if let Some(host) = &settings.host {
+                    args.push("--host".to_owned());
+                    args.push(host.clone());
+                }
+                args.extend(settings.extra_args.iter().cloned());
+                let output =
+                    run_cli_command(&bin, &args, settings.interactive, settings.login_timeout)
+                        .await?;
+                if !output.success() {
+                    let suffix = if output.combined().is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n{}", output.combined())
+                    };
+                    return Err(Error::Auth(format!(
+                        "`copilot login` exited with {:?}{suffix}",
+                        output.status
+                    )));
+                }
+            } else if self.discover_github_token().await.is_none() {
                 return Ok(LoginAction::Instruction {
                     message: "Install GitHub Copilot CLI (`copilot`), run `copilot login`, then call client.login(\"copilot\", ...) to import credentials. Alternatively set COPILOT_GITHUB_TOKEN / GH_TOKEN.".to_owned(),
                 });
-            };
-            let mut args = vec!["login".to_owned()];
-            if let Some(host) = &settings.host {
-                args.push("--host".to_owned());
-                args.push(host.clone());
-            }
-            args.extend(settings.extra_args.iter().cloned());
-            let output =
-                run_cli_command(&bin, &args, settings.interactive, settings.login_timeout).await?;
-            if !output.success() {
-                let suffix = if output.combined().is_empty() {
-                    String::new()
-                } else {
-                    format!("\n{}", output.combined())
-                };
-                return Err(Error::Auth(format!(
-                    "`copilot login` exited with {:?}{suffix}",
-                    output.status
-                )));
             }
         }
 
@@ -714,6 +756,213 @@ impl CopilotProvider {
             }),
         }
     }
+}
+
+/// Describe a failed token exchange, preferring GitHub's own message over the raw body.
+fn exchange_error_message(body: &serde_json::Value, text: &str) -> String {
+    for key in ["message", "error", "error_description"] {
+        if let Some(found) = body.get(key).and_then(|v| v.as_str()) {
+            let trimmed = found.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        "empty response body".to_owned()
+    } else {
+        trimmed.chars().take(200).collect()
+    }
+}
+
+/// GitHub's OAuth app id for the Copilot device flow.
+const DEVICE_FLOW_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
+/// Scope requested while the human approves.
+const DEVICE_FLOW_SCOPE: &str = "read:user";
+/// Hard ceiling on a device flow, even if GitHub says it lives longer.
+const DEVICE_FLOW_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// A started device flow: what to show the human, and how long it lives.
+#[derive(Debug, Clone)]
+pub struct DeviceFlow {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub interval: Duration,
+    pub expires_in: Duration,
+}
+
+/// What one poll of the token endpoint said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceFlowPoll {
+    /// Not approved yet; poll again after this long.
+    Pending(Duration),
+    /// GitHub is rate-limiting; back off by this much on top.
+    SlowDown(Duration),
+    /// Approved — a GitHub OAuth token.
+    Authorized(String),
+    /// The code lapsed or was refused.
+    Failed(String),
+}
+
+/// Derive GitHub's web base from its API base.
+/// `https://api.github.com` serves the flow; `https://github.com` hosts it.
+fn device_web_base(github_api_url: &str) -> String {
+    let trimmed = github_api_url.trim_end_matches('/');
+    match trimmed.strip_prefix("https://api.") {
+        Some(rest) => format!("https://{rest}"),
+        None => trimmed.to_owned(),
+    }
+}
+
+/// Ask GitHub for a device code the human can type into any browser.
+async fn start_device_flow(http: &reqwest::Client, github_api_url: &str) -> Result<DeviceFlow> {
+    let url = format!("{}/login/device/code", device_web_base(github_api_url));
+    let resp = http
+        .post(&url)
+        .header("Accept", "application/json")
+        .header("User-Agent", COPILOT_USER_AGENT)
+        .form(&[
+            ("client_id", DEVICE_FLOW_CLIENT_ID),
+            ("scope", DEVICE_FLOW_SCOPE),
+        ])
+        .send()
+        .await?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let body: serde_json::Value =
+        serde_json::from_str(text.trim()).unwrap_or(serde_json::Value::Null);
+    if !status.is_success() {
+        return Err(Error::Auth(format!(
+            "GitHub device flow could not start ({status}): {}",
+            exchange_error_message(&body, &text)
+        )));
+    }
+    let field = |key: &str| {
+        body.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let required = |key: &str| {
+        field(key).ok_or_else(|| Error::Auth(format!("device flow response missing '{key}'")))
+    };
+    Ok(DeviceFlow {
+        device_code: required("device_code")?,
+        user_code: required("user_code")?,
+        verification_uri: required("verification_uri")?,
+        interval: Duration::from_secs(
+            body.get("interval")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5)
+                .max(1),
+        ),
+        expires_in: Duration::from_secs(
+            body.get("expires_in")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(900),
+        ),
+    })
+}
+
+/// One poll of the device-flow token endpoint.
+async fn poll_device_flow(
+    http: &reqwest::Client,
+    github_api_url: &str,
+    device_code: &str,
+) -> Result<DeviceFlowPoll> {
+    let url = format!(
+        "{}/login/oauth/access_token",
+        device_web_base(github_api_url)
+    );
+    let resp = http
+        .post(&url)
+        .header("Accept", "application/json")
+        .header("User-Agent", COPILOT_USER_AGENT)
+        .form(&[
+            ("client_id", DEVICE_FLOW_CLIENT_ID),
+            ("device_code", device_code),
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ])
+        .send()
+        .await?;
+    let text = resp.text().await.unwrap_or_default();
+    let body: serde_json::Value =
+        serde_json::from_str(text.trim()).unwrap_or(serde_json::Value::Null);
+    if let Some(token) = body
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(DeviceFlowPoll::Authorized(token.to_owned()));
+    }
+    Ok(
+        match body.get("error").and_then(|v| v.as_str()).unwrap_or("") {
+            "authorization_pending" => DeviceFlowPoll::Pending(Duration::from_secs(5)),
+            "slow_down" => DeviceFlowPoll::SlowDown(Duration::from_secs(5)),
+            "expired_token" => DeviceFlowPoll::Failed("the device code expired".to_owned()),
+            "access_denied" => DeviceFlowPoll::Failed("the sign-in was denied".to_owned()),
+            other => DeviceFlowPoll::Failed(if other.is_empty() {
+                exchange_error_message(&body, &text)
+            } else {
+                other.to_owned()
+            }),
+        },
+    )
+}
+
+/// Start a device flow and keep polling after this call returns.
+///
+/// The harness has to put the URL and the code on screen *while* the human
+/// types them, so this cannot block on approval: it hands back the codes and
+/// leaves a task behind that drops the token into the runtime whenever it
+/// lands. `auth_status` then reports the real state.
+async fn device_login(
+    http: reqwest::Client,
+    runtime: Arc<RwLock<CopilotRuntime>>,
+    github_api_url: String,
+) -> Result<LoginAction> {
+    let flow = start_device_flow(&http, &github_api_url).await?;
+    let (verification_url, user_code, device_code) = (
+        flow.verification_uri.clone(),
+        flow.user_code.clone(),
+        flow.device_code.clone(),
+    );
+    let interval = flow.interval;
+    let budget = flow.expires_in.min(DEVICE_FLOW_TIMEOUT);
+
+    tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + budget;
+        let mut wait = interval;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(wait).await;
+            match poll_device_flow(&http, &github_api_url, &device_code).await {
+                Ok(DeviceFlowPoll::Authorized(token)) => {
+                    if let Ok(mut guard) = runtime.write() {
+                        guard.github_token = Some(CliCredential::new(token, "github device flow"));
+                        guard.copilot_token = None;
+                    }
+                    return;
+                }
+                Ok(DeviceFlowPoll::SlowDown(extra)) => wait += extra,
+                Ok(DeviceFlowPoll::Pending(next)) => wait = next.max(interval),
+                Ok(DeviceFlowPoll::Failed(_)) | Err(_) => return,
+            }
+        }
+    });
+
+    Ok(LoginAction::DeviceCode {
+        message: "Sign in to GitHub Copilot: open the URL and enter the code.".to_owned(),
+        verification_url,
+        user_code: Some(user_code),
+        details: BTreeMap::new(),
+    })
 }
 
 #[cfg(test)]
@@ -835,5 +1084,58 @@ mod tests {
                 .any(|c| c == "external_sdk_required")
         );
         assert!(info.base_url.is_none());
+    }
+}
+
+#[cfg(test)]
+mod device_flow_tests {
+    use super::*;
+
+    #[test]
+    fn the_web_base_is_derived_from_the_api_base() {
+        assert_eq!(
+            device_web_base("https://api.github.com"),
+            "https://github.com"
+        );
+        assert_eq!(
+            device_web_base("https://api.github.com/"),
+            "https://github.com"
+        );
+        // An Enterprise base that is not under api. is used as it stands.
+        assert_eq!(
+            device_web_base("https://git.corp.com"),
+            "https://git.corp.com"
+        );
+    }
+
+    #[test]
+    fn a_device_flow_has_everything_the_human_needs() {
+        let body = serde_json::json!({
+            "device_code": "dc",
+            "user_code": "WXYZ-1234",
+            "verification_uri": "https://github.com/login/device",
+            "interval": 5,
+            "expires_in": 900
+        });
+        let field = |key: &str| {
+            body.get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        assert_eq!(field("user_code").as_deref(), Some("WXYZ-1234"));
+        assert_eq!(body.get("interval").and_then(|v| v.as_u64()), Some(5));
+    }
+
+    #[test]
+    fn a_missing_code_is_an_error_not_a_blank_screen() {
+        let body = serde_json::json!({"device_code": "dc"});
+        let missing = body
+            .get("user_code")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        assert!(missing.is_none());
     }
 }

@@ -17,7 +17,7 @@ all-features = true
 [features]
 default = ["native-providers"]
 # Built-in providers implemented via reqwest (OpenAI-compatible, Anthropic, OpenRouter, Copilot).
-native-providers = ["dep:reqwest"]
+native-providers = ["dep:reqwest", "dep:sha2", "dep:base64", "dep:getrandom"]
 # SSE streaming for built-in providers + Client::chat_stream.
 streaming = ["native-providers", "reqwest/stream", "dep:futures-core", "dep:futures-util", "dep:async-stream"]
 # Local server profiles, health checks, readiness waiting and discovery.
@@ -32,7 +32,7 @@ async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["rt", "macros", "time", "sync", "process", "io-util"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "sync", "process", "io-util", "net"] }
 url = "2"
 bytes = "1"
 
@@ -40,6 +40,11 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 futures-core = { version = "0.3", optional = true }
 futures-util = { version = "0.3", optional = true }
 async-stream = { version = "0.3", optional = true }
+# PKCE (S256) for the browser OAuth flows: hash the verifier, encode it, and
+# seed it from the OS. All three are behind `native-providers` like reqwest.
+sha2 = { version = "0.10", optional = true }
+base64 = { version = "0.22", optional = true }
+getrandom = { version = "0.2", optional = true }
 
 [dev-dependencies]
 # `net` for the hand-rolled TCP test servers. Declared rather than inherited

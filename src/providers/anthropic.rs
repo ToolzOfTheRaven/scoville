@@ -1,3 +1,4 @@
+use crate::oauth::{self, CALLBACK_HOST, CALLBACK_PATH, CALLBACK_PORT, OAuthTokens, Pkce};
 use crate::{
     cli_auth::{
         CliCredential, CliLoginSettings, env_var, find_executable, home_dir, nested_string,
@@ -351,6 +352,70 @@ impl AnthropicProvider {
             refreshed = refreshed.with_expiry_secs(crate::cli_auth::now_ms() / 1000 + expires_in);
         }
         Some(refreshed)
+    }
+
+    /// Sign in without the `claude` CLI: PKCE in the browser, the redirect
+    /// caught on a loopback port, the code traded for tokens in the background.
+    ///
+    /// Returns as soon as the URL is known, the way Copilot's device flow does:
+    /// the harness displays [`LoginAction::DeviceCode::verification_url`], and
+    /// the credential appears in [`AuthProvider::auth_status`] once the human
+    /// finishes. Nothing is written to stderr — presenting the URL is the
+    /// harness's job, not this library's.
+    async fn browser_login(&self, timeout: Duration) -> Result<LoginAction> {
+        let pkce = Pkce::generate()?;
+        let server = oauth::CallbackServer::bind(CALLBACK_HOST, CALLBACK_PORT, CALLBACK_PATH)
+            .await?
+            .with_state(pkce.verifier.clone());
+        let redirect_uri = server.redirect_uri().to_owned();
+        let url = oauth::authorize_url(&redirect_uri, &pkce)
+            .map_err(|e| Error::Config(format!("could not build the authorize URL: {e}")))?;
+
+        let http = self.http.clone();
+        let runtime = self.runtime.clone();
+        // The verifier travels with the task: it is both the `state` that
+        // proves the redirect is ours and the `code_verifier` the token endpoint
+        // checks against the challenge.
+        let verifier = pkce.verifier.clone();
+        tokio::spawn(async move {
+            let outcome = async {
+                let code = server.wait_for_code(timeout).await?;
+                let tokens =
+                    oauth::exchange_code(&http, &code, &verifier, &verifier, &redirect_uri).await?;
+                Ok::<_, Error>(Self::credential_from_tokens(&tokens))
+            }
+            .await;
+            if let Ok(cred) = outcome
+                && let Ok(mut guard) = runtime.write()
+            {
+                *guard = Some(cred);
+            }
+        });
+
+        Ok(LoginAction::DeviceCode {
+            message: "Sign in to Anthropic: open the URL and approve the request. \
+                      Credentials are imported automatically once you do."
+                .to_owned(),
+            verification_url: url,
+            user_code: None,
+            details: BTreeMap::new(),
+        })
+    }
+
+    /// Convert exchanged tokens into the credential the rest of the provider
+    /// consumes, so a browser login and a CLI import are interchangeable.
+    fn credential_from_tokens(tokens: &OAuthTokens) -> CliCredential {
+        let mut cred = CliCredential::new(tokens.access_token.clone(), "anthropic browser login")
+            .with_expiry_ms(tokens.expires_at_ms);
+        if let Some(refresh) = tokens
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|refresh| !refresh.is_empty())
+        {
+            cred = cred.with_refresh_token(refresh);
+        }
+        cred
     }
 
     fn headers(&self) -> Result<HeaderMap> {
@@ -866,6 +931,13 @@ impl AuthProvider for AnthropicProvider {
                 Some("CLAUDE_CLI_PATH"),
                 &["claude"],
             ) else {
+                // No Claude Code on this machine. Telling the user to install a
+                // CLI just to obtain a subscription token is a worse answer
+                // than running the OAuth flow ourselves — but only worth doing
+                // when a human is there to open the URL.
+                if settings.interactive {
+                    return self.browser_login(settings.login_timeout).await;
+                }
                 return Ok(LoginAction::Instruction {
                     message: "Install Claude Code CLI (`claude`), run `claude auth login`, then call client.login(\"anthropic\", ...) to import credentials. Alternatively set ANTHROPIC_API_KEY.".to_owned(),
                 });
@@ -1204,6 +1276,46 @@ mod tests {
     fn provider() -> AnthropicProvider {
         AnthropicProvider::new(AnthropicConfig::default().with_api_key("test-key"))
             .expect("provider")
+    }
+
+    /// A browser login has to yield the same credential shape a CLI import
+    /// does, or `headers()` and the refresh path would not see it.
+    #[test]
+    fn browser_login_tokens_become_a_usable_credential() {
+        let tokens = crate::oauth::OAuthTokens::from_response(
+            &json!({
+                "access_token": "sk-ant-oat01-token",
+                "refresh_token": "sk-ant-ort01-token",
+                "expires_in": 3600,
+            }),
+            now_ms(),
+        )
+        .expect("tokens");
+
+        let cred = AnthropicProvider::credential_from_tokens(&tokens);
+        assert_eq!(cred.token, "sk-ant-oat01-token");
+        assert_eq!(cred.refresh_token.as_deref(), Some("sk-ant-ort01-token"));
+        // Expiry must survive: a credential that looks unexpired forever would
+        // never be refreshed, and a credential that looks expired would be
+        // refreshed on every single request.
+        assert!(!cred.is_expired());
+        assert_eq!(cred.expires_at_ms, Some(tokens.expires_at_ms));
+    }
+
+    /// A blank refresh token is dropped rather than stored, because the refresh
+    /// path keys off `refresh_token` being present and would otherwise attempt
+    /// a refresh with an empty string on every request.
+    #[test]
+    fn a_blank_refresh_token_is_not_stored() {
+        let tokens = crate::oauth::OAuthTokens::from_response(
+            &json!({"access_token": "at", "refresh_token": "   ", "expires_in": 60}),
+            now_ms(),
+        )
+        .expect("tokens");
+        assert_eq!(
+            AnthropicProvider::credential_from_tokens(&tokens).refresh_token,
+            None
+        );
     }
 
     /// Thinking is opt-in on Anthropic: no `reasoning` means no `thinking` key,
