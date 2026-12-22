@@ -7,6 +7,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- **`OpenAiCompatibleConfig::max_redirects` bounds the redirects a provider
+  follows.** The OpenAI-compatible client previously inherited reqwest's default
+  of 10, a number from another crate that a caller bounding its own HTTP stacks
+  could not reach. Two transports then disagreed: the same looping URL refused on
+  one and followed on the other. `with_max_redirects(n)` applies
+  `Policy::limited(n)`; unset, the previous behaviour is unchanged, and the field
+  is skipped when serializing, so existing configs stay byte-identical. Covered
+  by a test that counts the hops a redirect loop actually served — 4 with the cap
+  set to 3, 11 without — so it fails if the setting is ignored rather than
+  passing either way.
+
 ## [0.1.0-alpha.3] - 2026-12-22
 
 Third alpha: correctness fixes for streaming and error handling on top of

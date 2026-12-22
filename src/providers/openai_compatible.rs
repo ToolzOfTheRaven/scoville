@@ -39,6 +39,14 @@ pub struct OpenAiCompatibleConfig {
     /// If true, list_models() returns an empty list instead of calling /models.
     #[serde(default)]
     pub skip_model_listing: bool,
+    /// Cap on redirects followed before the request fails.
+    ///
+    /// `None` leaves reqwest's own default (10) in place. A harness that already
+    /// bounds its other HTTP stack can now spend the same budget here instead of
+    /// having one transport refuse a looping URL while the other keeps following
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_redirects: Option<usize>,
 }
 
 impl OpenAiCompatibleConfig {
@@ -56,6 +64,7 @@ impl OpenAiCompatibleConfig {
             extra_headers: BTreeMap::new(),
             auth_hint: None,
             skip_model_listing: false,
+            max_redirects: None,
         }
     }
 
@@ -73,6 +82,16 @@ impl OpenAiCompatibleConfig {
     }
     pub fn with_auth_hint(mut self, hint: impl Into<String>) -> Self {
         self.auth_hint = Some(hint.into());
+        self
+    }
+
+    /// Bound the redirects this provider follows.
+    ///
+    /// Unset, the provider inherits reqwest's default of 10. That is an
+    /// arbitrary number from a different crate, and a harness bounding its own
+    /// transports cannot reach it — setting it makes the budget the caller's.
+    pub fn with_max_redirects(mut self, max: usize) -> Self {
+        self.max_redirects = Some(max);
         self
     }
 
@@ -113,13 +132,16 @@ pub struct OpenAiCompatibleProvider {
 
 impl OpenAiCompatibleProvider {
     pub fn new(config: OpenAiCompatibleConfig) -> Result<Self> {
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .user_agent("scoville/0.1")
             // Bound the connect phase. Without it an unreachable host hangs on
             // TCP SYN for the OS default (minutes), and the caller's own
             // deadline is the only thing that would ever notice.
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .build()?;
+            .connect_timeout(std::time::Duration::from_secs(10));
+        if let Some(max) = config.max_redirects {
+            builder = builder.redirect(reqwest::redirect::Policy::limited(max));
+        }
+        let http = builder.build()?;
         Ok(Self { config, http })
     }
 

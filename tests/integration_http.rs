@@ -8,6 +8,8 @@ use scoville::{
 };
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -431,4 +433,90 @@ async fn an_oversized_error_body_is_capped() {
         "the message stays near the cap, got {} chars",
         text.len()
     );
+}
+
+/// A server that answers every request with a redirect back to itself, and
+/// counts how many it served.
+///
+/// The loop never ends on its own: only a client-side budget stops it. Counting
+/// the hops is the point — a client that ignored the configured cap would keep
+/// going to reqwest's default instead, and the two look identical from the
+/// error alone.
+async fn spawn_redirect_loop() -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let base = format!("http://{addr}");
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&seen);
+    let redirect_to = base.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {redirect_to}/v1/models\r\nContent-Length: 0\r\n\r\n"
+            );
+            if socket.write_all(response.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    (base, seen)
+}
+
+/// The cap the caller configures is the cap that is enforced.
+///
+/// reqwest's default of 10 is an arbitrary number from another crate, and a
+/// harness bounding its own transports cannot reach it. If the setting were
+/// ignored the loop would run to eleven hops; four proves the caller's number
+/// is the one in force.
+#[tokio::test]
+async fn a_configured_redirect_cap_is_the_one_enforced() {
+    let (base, seen) = spawn_redirect_loop().await;
+    let provider = OpenAiCompatibleProvider::new(
+        OpenAiCompatibleConfig::new("local", "Local", format!("{base}/v1")).with_max_redirects(3),
+    )
+    .expect("provider");
+
+    let error = provider
+        .list_models()
+        .await
+        .expect_err("the loop must not finish");
+    let text = error.to_string();
+    assert!(
+        text.contains("redirect"),
+        "the failure names the cause: {text}"
+    );
+
+    // One request plus three redirects.
+    let hops = seen.load(Ordering::SeqCst);
+    assert_eq!(hops, 4, "the cap stopped the loop after three redirects");
+}
+
+/// The cap is optional, and unset means "leave the transport alone".
+///
+/// Serializing `None` away keeps existing configs byte-identical, so adding the
+/// field is not a wire-format change for anyone who does not set it.
+#[test]
+fn max_redirects_is_omitted_unless_it_is_set() {
+    let plain = OpenAiCompatibleConfig::new("local", "Local", "http://x/v1");
+    let json = serde_json::to_string(&plain).expect("serialize");
+    assert!(
+        !json.contains("max_redirects"),
+        "unset is not on the wire: {json}"
+    );
+
+    let capped = plain.clone().with_max_redirects(5);
+    let json = serde_json::to_string(&capped).expect("serialize");
+    assert!(
+        json.contains("\"max_redirects\":5"),
+        "set is on the wire: {json}"
+    );
+
+    // A config that predates the field still deserializes.
+    let back: OpenAiCompatibleConfig = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(back.max_redirects, Some(5));
 }
