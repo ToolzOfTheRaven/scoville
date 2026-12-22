@@ -1,10 +1,18 @@
-# Scoville
+<p align="center">
+  <img src="assets/logo.png" alt="Scoville" width="128" height="128">
+</p>
+
+<h1 align="center">Scoville</h1>
+
+<p align="center">
+  <strong>One API. Multiple providers. Minimal integration friction.</strong>
+</p>
+
+---
 
 **Scoville** is a Rust library that gives your application one common interface for AI inference across cloud and local providers.
 
 It is designed for harnesses, agents, desktop apps, and backend services that need to support multiple model backends without wiring each provider SDK separately.
-
-> One API. Multiple providers. Minimal integration friction.
 
 ---
 
