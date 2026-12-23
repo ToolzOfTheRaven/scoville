@@ -500,14 +500,9 @@ yield `None`, never a guessed number. For offline math,
 
 ### Where the prices come from
 
-The catalog is generated, not typed by hand — `scripts/gen_price_catalog.py`
-reads an installed pi harness's provider catalog and writes `src/prices.json`:
-
-```bash
-python3 scripts/gen_price_catalog.py \
-  ~/.pi/agent/install/releases/<version>/node_modules/@earendil-works/pi-ai/dist/providers/data \
-  src/prices.json
-```
+The rates in `src/prices.json` are derived from the pi-ai provider catalog, not
+typed by hand — the file records its `source`, `pi_version` and `generated_at`,
+so you can always tell how current it is.
 
 Only chat models with a published cost are included. Image and classifier models
 are skipped because Scoville does chat calls, and router aliases (`openrouter/auto`,
