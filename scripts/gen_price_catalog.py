@@ -28,6 +28,24 @@ PROVIDER_FILES = {
 }
 
 
+# Router aliases, not models. Their cost depends on which model they dispatch
+# to, so the source lists them at 0/0 — and pricing them at zero would report a
+# paid call as a free one. Excluded rather than guessed; a harness that wants a
+# number for these can register one. Genuinely free models (`:free`,
+# `openrouter/free`) stay: their zero is real.
+ROUTER_ALIASES = frozenset(
+    {
+        "auto",
+        "openrouter/auto",
+        "openrouter/auto-beta",
+        "openrouter/auto-code",
+        "openrouter/fusion",
+        "openrouter/pareto-code",
+        "typesafe/jev-router",
+    }
+)
+
+
 def canonical_id(model_id: str) -> str:
     """Drop pi's leading `~` (its "latest alias" marker).
 
@@ -77,6 +95,7 @@ def main(argv: list[str]) -> int:
 
     providers: dict[str, dict] = {}
     conflicts: list[str] = []
+    routers = 0
 
     for file_stem, provider_id in PROVIDER_FILES.items():
         path = data_dir / f"{file_stem}.json"
@@ -94,6 +113,9 @@ def main(argv: list[str]) -> int:
                 if record is None:
                     continue
                 model_id = canonical_id(entry.get("id") or key.removeprefix("chat:"))
+                if model_id in ROUTER_ALIASES:
+                    routers += 1
+                    continue
                 previous = bucket.get(model_id)
                 if previous is not None and previous != record:
                     conflicts.append(f"{provider_id}/{model_id}")
@@ -113,6 +135,8 @@ def main(argv: list[str]) -> int:
     print(f"{out_path}: {total} models across {len(providers)} providers")
     for name, models in sorted(providers.items()):
         print(f"  {name}: {len(models)}")
+    if routers:
+        print(f"skipped {routers} router aliases (cost depends on the dispatched model)")
     if conflicts:
         print(f"note: {len(conflicts)} ids seen with differing prices, first kept", file=sys.stderr)
     return 0

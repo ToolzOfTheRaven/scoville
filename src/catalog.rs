@@ -140,22 +140,36 @@ impl CatalogMeta {
 
 /// Look up pricing for a (provider, model) pair in the bundled catalog.
 ///
-/// Matching is exact first, then normalized (case-insensitive, `~` and release
-/// date stripped). `None` when the provider or model is not covered — scoville
+/// Matching is exact first. Only when that misses does it normalize
+/// (case-insensitive, `~` and release date stripped), and then only if every
+/// entry that normalizes to the same key agrees on price.
+///
+/// That guard matters: dated snapshots do not always share their base model's
+/// rate — `openai/gpt-4o-2024-05-13` is twice the price of `openai/gpt-4o`. So
+/// an id that normalizes onto a group with divergent prices resolves to `None`
+/// rather than to whichever entry the map happened to visit first. Scoville
 /// never invents a price.
 pub fn lookup(provider: &str, model: &str) -> Option<ModelPricing> {
     let providers = &catalog().providers;
     let models = providers.get(provider)?;
 
+    // An exact id keeps its own listed rate, whatever its siblings cost.
     if let Some(hit) = models.get(model) {
         return Some(hit.clone());
     }
 
     let normalized = normalize(model);
-    models
+    let mut matches = models
         .iter()
-        .find(|(key, _)| normalize(key) == normalized)
-        .map(|(_, pricing)| pricing.clone())
+        .filter(|(key, _)| normalize(key) == normalized)
+        .map(|(_, pricing)| pricing);
+
+    let first = matches.next()?;
+    // Ambiguous normalization: agree on price or say nothing.
+    if matches.any(|other| other != first) {
+        return None;
+    }
+    Some(first.clone())
 }
 
 /// Every model id the catalog prices for one provider, sorted.
@@ -214,6 +228,54 @@ mod tests {
             let hit = lookup("anthropic", alias).expect("normalized lookup");
             assert_eq!(hit.input, exact.input, "{alias} should match");
         }
+    }
+
+    #[test]
+    fn divergent_snapshots_are_not_guessed_at() {
+        // `openai/gpt-4o-2024-05-13` costs twice what `openai/gpt-4o` does, so an
+        // id that normalizes onto that group must resolve to nothing rather than
+        // to whichever snapshot the map visited first.
+        assert_eq!(
+            lookup("openrouter", "openai/gpt-4o-2024-05-13").map(|p| p.input),
+            Some(5.0)
+        );
+        assert_eq!(
+            lookup("openrouter", "openai/gpt-4o").map(|p| p.input),
+            Some(2.5)
+        );
+        assert_eq!(
+            lookup("openrouter", "openai/gpt-4o-1999-01-01"),
+            None,
+            "an unknown snapshot must not inherit a guessed rate"
+        );
+    }
+
+    #[test]
+    fn router_aliases_are_not_priced_as_free() {
+        // A router dispatches to some other model, so its price is unknown. The
+        // source lists these at 0/0; reporting that as a real zero would call a
+        // paid call free. They must simply be absent.
+        for alias in [
+            "auto",
+            "openrouter/auto",
+            "openrouter/fusion",
+            "openrouter/pareto-code",
+            "typesafe/jev-router",
+        ] {
+            assert_eq!(
+                lookup("openrouter", alias),
+                None,
+                "{alias} is a router, not a priced model"
+            );
+        }
+    }
+
+    #[test]
+    fn genuinely_free_models_keep_their_real_zero() {
+        // These cost nothing, so zero is the honest answer, not a placeholder.
+        let pricing = lookup("openrouter", "z-ai/glm-5.3:free").expect("priced free");
+        assert_eq!(pricing.input, 0.0);
+        assert_eq!(pricing.output, 0.0);
     }
 
     #[test]

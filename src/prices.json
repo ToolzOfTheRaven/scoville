@@ -1214,12 +1214,6 @@
     "cache_read": 0.1,
     "cache_write": 2.5
    },
-   "auto": {
-    "input": 0,
-    "output": 0,
-    "cache_read": 0,
-    "cache_write": 0
-   },
    "baidu/ernie-5.5-flash-preview": {
     "input": 0.28,
     "output": 1.13,
@@ -3293,37 +3287,7 @@
      }
     ]
    },
-   "openrouter/auto": {
-    "input": 0,
-    "output": 0,
-    "cache_read": 0,
-    "cache_write": 0
-   },
-   "openrouter/auto-beta": {
-    "input": 0,
-    "output": 0,
-    "cache_read": 0,
-    "cache_write": 0
-   },
-   "openrouter/auto-code": {
-    "input": 0,
-    "output": 0,
-    "cache_read": 0,
-    "cache_write": 0
-   },
    "openrouter/free": {
-    "input": 0,
-    "output": 0,
-    "cache_read": 0,
-    "cache_write": 0
-   },
-   "openrouter/fusion": {
-    "input": 0,
-    "output": 0,
-    "cache_read": 0,
-    "cache_write": 0
-   },
-   "openrouter/pareto-code": {
     "input": 0,
     "output": 0,
     "cache_read": 0,
@@ -3887,12 +3851,6 @@
     "input": 0.36,
     "output": 0.96,
     "cache_read": 0.08,
-    "cache_write": 0
-   },
-   "typesafe/jev-router": {
-    "input": 0,
-    "output": 0,
-    "cache_read": 0,
     "cache_write": 0
    },
    "upstage/solar-mini-4-5": {

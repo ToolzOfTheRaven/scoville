@@ -42,7 +42,7 @@ Scoville provides a stable, harness-friendly abstraction:
 - **Browser OAuth (PKCE)** — sign in to Anthropic without the `claude` CLI, or use Copilot's GitHub device flow: Scoville hands you the verification URL to display and completes the token exchange in the background
 - **Honest degradation** — when a provider has to adapt a request (drop `temperature` under extended thinking, clamp a thinking budget, truncate stop sequences), it says so through `ChatResponse::warnings()` instead of quietly doing something different from what was asked
 - **Harness snapshot** — one serializable snapshot containing providers, models, and auth states
-- **Cost estimation** — a built-in price catalog for the built-in providers (519 models across Anthropic, OpenRouter, Copilot, OpenAI) means `Client::estimate_cost` works with no setup: the response already carries its provider and model. Cache rates and long-context tiers are applied when known, `None` when nothing covers the pair
+- **Cost estimation** — a built-in price catalog for the built-in providers (512 models across Anthropic, OpenRouter, Copilot, OpenAI) means `Client::estimate_cost` works with no setup: the response already carries its provider and model. Cache rates and long-context tiers are applied when known, `None` when nothing covers the pair
 - **Auth primitives** — `auth_status`, `login`, `logout` where supported
 - **Provider metadata** — capabilities, auth hints, base URL, display name
 - **Typed errors** — configuration, auth, provider, HTTP, and unsupported-capability errors
@@ -509,10 +509,16 @@ python3 scripts/gen_price_catalog.py \
   src/prices.json
 ```
 
-Only chat models with a published cost are included; image and classifier
-models are skipped because Scoville does chat calls. Local backends (llama.cpp,
-Ollama, vLLM, …) are deliberately absent — there is no per-token price to
-report, and returning zero would be a lie.
+Only chat models with a published cost are included. Image and classifier models
+are skipped because Scoville does chat calls, and router aliases (`openrouter/auto`,
+`openrouter/fusion`, …) are skipped because their price depends on the model they
+dispatch to — a zero there would call a paid call free. Genuinely free models
+keep their real zero. Local backends (llama.cpp, Ollama, vLLM, …) are absent for
+the same reason: there is no per-token price to report.
+
+Model ids are matched exactly first. Normalization (case, `~`, release dates) is
+only a fallback, and only when every entry it matches agrees on price — dated
+snapshots do not always share their base model's rate.
 
 ## Custom Provider / SDK Adapter
 
