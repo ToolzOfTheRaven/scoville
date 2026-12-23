@@ -52,7 +52,10 @@ pub(super) fn block_index(payload: &serde_json::Value) -> usize {
 
 /// An `error` event, or any payload carrying an `error` object, ends the stream.
 #[cfg(feature = "streaming")]
-pub(super) fn stream_error_message(event_type: &str, payload: &serde_json::Value) -> Option<String> {
+pub(super) fn stream_error_message(
+    event_type: &str,
+    payload: &serde_json::Value,
+) -> Option<String> {
     if event_type != "error" && payload.get("error").is_none() {
         return None;
     }
@@ -181,7 +184,9 @@ pub(super) fn image_source(url: &str) -> Option<serde_json::Value> {
     Some(serde_json::json!({"type": "url", "url": url}))
 }
 
-pub(super) fn split_system_messages(messages: &[Message]) -> (Option<String>, Vec<serde_json::Value>) {
+pub(super) fn split_system_messages(
+    messages: &[Message],
+) -> (Option<String>, Vec<serde_json::Value>) {
     let mut system_parts: Vec<String> = Vec::new();
     let mut out: Vec<serde_json::Value> = Vec::new();
     let mut i = 0;

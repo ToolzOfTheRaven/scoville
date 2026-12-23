@@ -79,6 +79,8 @@ redacted_debug!(OpenAiCompatibleConfig {
 });
 
 impl OpenAiCompatibleConfig {
+    /// A config for a server at `base_url`, with no credential, no default model
+    /// and streaming usage enabled.
     pub fn new(
         id: impl Into<String>,
         display_name: impl Into<String>,
@@ -98,18 +100,22 @@ impl OpenAiCompatibleConfig {
         }
     }
 
+    /// Send this key as a bearer token on every request.
     pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
         self.api_key = Some(api_key.into());
         self
     }
+    /// Set the model used when a request names none.
     pub fn with_default_model(mut self, model: impl Into<String>) -> Self {
         self.default_model = Some(model.into());
         self
     }
+    /// Add a header sent with every request, replacing any previous value for `name`.
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.extra_headers.insert(name.into(), value.into());
         self
     }
+    /// Set the advice shown when the server rejects the request for want of auth.
     pub fn with_auth_hint(mut self, hint: impl Into<String>) -> Self {
         self.auth_hint = Some(hint.into());
         self
@@ -171,11 +177,14 @@ pub struct OpenAiCompatibleProvider {
 }
 
 impl OpenAiCompatibleProvider {
+    /// Build the provider, applying the config's redirect budget to its client.
+    /// Fails on an unusable `base_url` or redirect budget.
     pub fn new(config: OpenAiCompatibleConfig) -> Result<Self> {
         let http = http::http_client(config.max_redirects)?;
         Ok(Self { config, http })
     }
 
+    /// The config this provider was built from.
     pub fn config(&self) -> &OpenAiCompatibleConfig {
         &self.config
     }

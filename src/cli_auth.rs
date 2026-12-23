@@ -579,8 +579,8 @@ impl CliLoginSettings {
         }
         let host = extra_str(&options.extra, "host").map(str::to_owned);
         let login_timeout = extra_millis(&options.extra, "timeout_ms").unwrap_or(default_timeout);
-        let poll_interval = extra_millis(&options.extra, "poll_interval_ms")
-            .unwrap_or(Duration::from_millis(500));
+        let poll_interval =
+            extra_millis(&options.extra, "poll_interval_ms").unwrap_or(Duration::from_millis(500));
 
         Self {
             interactive: options.interactive,

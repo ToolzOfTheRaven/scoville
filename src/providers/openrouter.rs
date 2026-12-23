@@ -19,12 +19,16 @@ use std::collections::BTreeMap;
 /// Configuration for OpenRouter.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct OpenRouterConfig {
+    /// Chat credential. Never serialized, so a saved config comes back without it.
     #[serde(skip_serializing)]
     pub api_key: Option<String>,
     /// Optional management key (for key management endpoints; not used for chat).
+    /// Never serialized, for the same reason as `api_key`.
     #[serde(skip_serializing)]
     pub management_key: Option<String>,
+    /// Chat completions endpoint.
     pub base_url: String,
+    /// Model used when a request names none.
     pub default_model: Option<String>,
     /// Optional app attribution header.
     pub http_referer: Option<String>,
@@ -58,26 +62,32 @@ impl Default for OpenRouterConfig {
 }
 
 impl OpenRouterConfig {
+    /// Set the chat credential, overriding `OPENROUTER_API_KEY`.
     pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
         self.api_key = Some(key.into());
         self
     }
+    /// Set the management key, overriding `OPENROUTER_MANAGEMENT_KEY`.
     pub fn with_management_key(mut self, key: impl Into<String>) -> Self {
         self.management_key = Some(key.into());
         self
     }
+    /// Point the provider at another OpenAI-compatible endpoint.
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = url.into();
         self
     }
+    /// Set the model used when a request names none.
     pub fn with_default_model(mut self, model: impl Into<String>) -> Self {
         self.default_model = Some(model.into());
         self
     }
+    /// Set the `HTTP-Referer` attribution header.
     pub fn with_http_referer(mut self, value: impl Into<String>) -> Self {
         self.http_referer = Some(value.into());
         self
     }
+    /// Set the `X-Title` attribution header.
     pub fn with_x_title(mut self, value: impl Into<String>) -> Self {
         self.x_title = Some(value.into());
         self
@@ -94,6 +104,8 @@ pub struct OpenRouterProvider {
 }
 
 impl OpenRouterProvider {
+    /// Build the provider, translating the config into its OpenAI-compatible
+    /// inner provider plus the attribution headers. Fails on an unusable `base_url`.
     pub fn new(config: OpenRouterConfig) -> Result<Self> {
         let mut inner_cfg =
             OpenAiCompatibleConfig::new("openrouter", "OpenRouter", config.base_url.clone());
@@ -114,10 +126,13 @@ impl OpenRouterProvider {
         Ok(Self { config, inner })
     }
 
+    /// Build from the environment: `OPENROUTER_API_KEY` and
+    /// `OPENROUTER_MANAGEMENT_KEY`, with OpenRouter's default endpoint.
     pub fn from_env() -> Result<Self> {
         Self::new(OpenRouterConfig::default())
     }
 
+    /// The config this provider was built from.
     pub fn config(&self) -> &OpenRouterConfig {
         &self.config
     }

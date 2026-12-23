@@ -128,6 +128,10 @@ impl CopilotConfig {
         }
     }
 
+    /// Set the model used when a request names none.
+    ///
+    /// In [`CopilotMode::OpenAiCompatible`] this is also pushed into the inner
+    /// proxy config, so the two cannot drift apart.
     pub fn with_default_model(mut self, model: impl Into<String>) -> Self {
         self.default_model = Some(model.into());
         if let CopilotMode::OpenAiCompatible(cfg) = &mut self.mode {
@@ -136,6 +140,7 @@ impl CopilotConfig {
         self
     }
 
+    /// Override where the Copilot CLI is found, bypassing `PATH`.
     pub fn with_cli_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.cli_path = Some(path.into());
         self
@@ -179,6 +184,9 @@ pub struct CopilotProvider {
 }
 
 impl CopilotProvider {
+    /// Build the provider, standing up the inner proxy provider only in
+    /// [`CopilotMode::OpenAiCompatible`]. Fails if the HTTP client or that inner
+    /// provider cannot be constructed.
     pub fn new(config: CopilotConfig) -> Result<Self> {
         let http = http::http_client(None)?;
         let inner = match &config.mode {
@@ -194,10 +202,12 @@ impl CopilotProvider {
         })
     }
 
+    /// Build from the environment, using CLI-discovery defaults.
     pub fn from_env() -> Result<Self> {
         Self::new(CopilotConfig::default())
     }
 
+    /// The config this provider was built from.
     pub fn config(&self) -> &CopilotConfig {
         &self.config
     }
@@ -866,11 +876,6 @@ pub(super) fn exchange_error_message(body: &serde_json::Value, text: &str) -> St
 
 /// Hard ceiling on a device flow, even if GitHub says it lives longer.
 const DEVICE_FLOW_TIMEOUT: Duration = Duration::from_secs(900);
-
-
-
-
-
 
 /// Start a device flow and keep polling after this call returns.
 ///

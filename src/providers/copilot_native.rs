@@ -150,6 +150,7 @@ impl std::fmt::Debug for CopilotNativeProvider {
 }
 
 impl CopilotNativeProvider {
+    /// Take ownership of an adapter, sharing it behind an `Arc`.
     pub fn new<A>(adapter: A) -> Self
     where
         A: CopilotSessionAdapter + 'static,
@@ -159,10 +160,12 @@ impl CopilotNativeProvider {
         }
     }
 
+    /// Wrap an already-shared adapter, so clones and the provider share one session.
     pub fn from_arc(adapter: Arc<dyn CopilotSessionAdapter>) -> Self {
         Self { adapter }
     }
 
+    /// The adapter backing this provider, for callers that need session control.
     pub fn adapter(&self) -> &dyn CopilotSessionAdapter {
         self.adapter.as_ref()
     }

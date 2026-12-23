@@ -190,6 +190,7 @@ pub(crate) async fn error_from_response(
 }
 
 impl Error {
+    /// Build an [`Error::Provider`] from the HTTP status a server returned.
     pub fn provider(provider: impl Into<String>, status: u16, message: impl Into<String>) -> Self {
         Self::Provider {
             provider: provider.into(),

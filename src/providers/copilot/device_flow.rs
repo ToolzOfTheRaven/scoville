@@ -5,7 +5,7 @@
 //! from the provider because it is GitHub's protocol, not Copilot's: nothing
 //! here knows about runtime state, credential storage or the chat API.
 
-use super::{exchange_error_message, http, COPILOT_USER_AGENT};
+use super::{COPILOT_USER_AGENT, exchange_error_message, http};
 use crate::error::{Error, Result};
 use std::time::Duration;
 
@@ -49,7 +49,10 @@ pub(super) fn device_web_base(github_api_url: &str) -> String {
 }
 
 /// Ask GitHub for a device code the human can type into any browser.
-pub(super) async fn start_device_flow(http: &reqwest::Client, github_api_url: &str) -> Result<DeviceFlow> {
+pub(super) async fn start_device_flow(
+    http: &reqwest::Client,
+    github_api_url: &str,
+) -> Result<DeviceFlow> {
     let url = http::join_url(&device_web_base(github_api_url), "/login/device/code")?;
     let resp = http
         .post(url)

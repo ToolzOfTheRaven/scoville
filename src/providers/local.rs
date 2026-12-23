@@ -39,6 +39,7 @@ impl LocalBackend {
         ]
     }
 
+    /// Stable identifier used in config files and discovery output.
     pub fn id(&self) -> &'static str {
         match self {
             Self::LlamaCpp => "llamacpp",
@@ -49,6 +50,7 @@ impl LocalBackend {
         }
     }
 
+    /// Name as the project spells it, for user-facing output.
     pub fn display_name(&self) -> &'static str {
         match self {
             Self::LlamaCpp => "llama.cpp",
@@ -59,6 +61,7 @@ impl LocalBackend {
         }
     }
 
+    /// Port the backend listens on out of the box.
     pub fn default_port(&self) -> u16 {
         match self {
             Self::LlamaCpp => 8080,
@@ -83,6 +86,7 @@ impl LocalBackend {
         }
     }
 
+    /// Advice shown when this backend needs credentials.
     pub fn default_auth_hint(&self) -> &'static str {
         match self {
             Self::LlamaCpp => "No auth required for local llama.cpp by default.",
@@ -97,10 +101,17 @@ impl LocalBackend {
 /// Configured local server profile.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LocalProfile {
+    /// Which backend this profile describes.
     pub backend: LocalBackend,
+    /// OpenAI-compatible base URL, typically the backend's default localhost one.
     pub base_url: String,
+    /// Model used when a request names none.
     #[serde(default)]
     pub default_model: Option<String>,
+    /// Credential for servers that enforce auth.
+    ///
+    /// Never serialized: a profile saved to disk comes back without it, so
+    /// callers must supply the key again rather than expecting it to persist.
     #[serde(default, skip_serializing)]
     pub api_key: Option<String>,
     /// Per-probe HTTP timeout in milliseconds.
@@ -132,21 +143,25 @@ impl LocalProfile {
         }
     }
 
+    /// Point the profile at a server other than the backend default.
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
         self
     }
 
+    /// Set the model used when a request names none.
     pub fn with_default_model(mut self, model: impl Into<String>) -> Self {
         self.default_model = Some(model.into());
         self
     }
 
+    /// Set the credential for servers that enforce auth. Not persisted.
     pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
         self.api_key = Some(key.into());
         self
     }
 
+    /// Set the per-probe HTTP timeout, stored in whole milliseconds.
     pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
         self.probe_timeout_ms = timeout.as_millis() as u64;
         self

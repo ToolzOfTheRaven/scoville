@@ -110,17 +110,26 @@ pub trait AuthProvider: Send + Sync {
 /// Authentication status.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuthStatus {
+    /// Provider id this status describes.
     pub provider: String,
+    /// Whether credentials are usable.
     pub state: AuthState,
+    /// Account or subscription label, when the provider reports one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// Human-readable explanation, e.g. what to set to log in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Provider-specific diagnostics.
+    ///
+    /// Keys are chosen per provider and are not a stable schema: treat this as
+    /// display information, not something to branch on.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub details: BTreeMap<String, serde_json::Value>,
 }
 
 impl AuthStatus {
+    /// A status where the provider could not be determined either way.
     pub fn unknown(provider: impl Into<String>) -> Self {
         Self {
             provider: provider.into(),

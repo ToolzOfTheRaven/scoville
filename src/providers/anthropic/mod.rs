@@ -1,6 +1,8 @@
 use super::http;
 use crate::oauth::{self, CALLBACK_HOST, CALLBACK_PATH, CALLBACK_PORT, OAuthTokens, Pkce};
 use crate::redact::redacted_debug;
+#[cfg(feature = "streaming")]
+use crate::types::Usage;
 use crate::{
     cli_auth::{
         CliCredential, CliLoginOutcome, CliLoginSettings, CliSpawn, env_var, find_executable,
@@ -14,8 +16,6 @@ use crate::{
     },
     types::{ChatRequest, ChatResponse, ModelInfo},
 };
-#[cfg(feature = "streaming")]
-use crate::types::Usage;
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -106,26 +106,32 @@ impl Default for AnthropicConfig {
 }
 
 impl AnthropicConfig {
+    /// Set the API key, overriding `ANTHROPIC_API_KEY`.
     pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
         self.api_key = Some(key.into());
         self
     }
+    /// Point the provider at another Messages-compatible endpoint.
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = url.into();
         self
     }
+    /// Set the model used when a request names none.
     pub fn with_default_model(mut self, model: impl Into<String>) -> Self {
         self.default_model = model.into();
         self
     }
+    /// Override where the Claude CLI is found, bypassing `CLAUDE_CLI_PATH` and `PATH`.
     pub fn with_cli_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.cli_path = Some(path.into());
         self
     }
+    /// Read credentials from this file instead of the default `~/.claude` location.
     pub fn with_credentials_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.credentials_path = Some(path.into());
         self
     }
+    /// Record the Claude CLI version, skipping the probe that would discover it.
     pub fn with_claude_cli_version(mut self, version: impl Into<String>) -> Self {
         self.claude_cli_version = Some(version.into());
         self
@@ -170,6 +176,8 @@ impl std::fmt::Debug for AnthropicAuth {
 }
 
 impl AnthropicProvider {
+    /// Build the provider from a config. Fails only if the HTTP client cannot be
+    /// constructed.
     pub fn new(config: AnthropicConfig) -> Result<Self> {
         let http = http::http_client(None)?;
         Ok(Self {
@@ -180,10 +188,12 @@ impl AnthropicProvider {
         })
     }
 
+    /// Build from the environment: `ANTHROPIC_API_KEY` and `CLAUDE_CLI_PATH`.
     pub fn from_env() -> Result<Self> {
         Self::new(AnthropicConfig::default())
     }
 
+    /// The config this provider was built from.
     pub fn config(&self) -> &AnthropicConfig {
         &self.config
     }
@@ -700,11 +710,6 @@ impl AnthropicProvider {
     }
 }
 
-
-
-
-
-
 /// State carried across one Anthropic SSE stream.
 ///
 /// Extracted from `stream_response` so every wire event has a small named
@@ -1197,22 +1202,14 @@ impl AuthProvider for AnthropicProvider {
     }
 }
 
-
-
-
-
-
-
-
-
 #[cfg(test)]
 mod tests {
     use super::wire::{content_to_anthropic, image_source};
     use super::*;
     use crate::cli_auth::now_ms;
-    use crate::types::{MIN_THINKING_BUDGET, Content, ContentPart, Message, Reasoning};
     #[cfg(feature = "streaming")]
     use crate::types::FinishReason;
+    use crate::types::{Content, ContentPart, MIN_THINKING_BUDGET, Message, Reasoning};
     use serde_json::json;
 
     fn provider() -> AnthropicProvider {

@@ -357,6 +357,7 @@ impl CallbackServer {
         self
     }
 
+    /// The callback URL to register with the provider, matching the local server.
     pub fn redirect_uri(&self) -> &str {
         &self.redirect_uri
     }
