@@ -10,24 +10,7 @@
 
 ---
 
-**Scoville** is a Rust library that gives your application one common interface for AI inference against local and remote OpenAI-compatible servers.
-
-It is designed for harnesses, agents, desktop apps, and backend services that need to support local model backends without wiring each server's quirks separately.
-
----
-
-## Why Scoville
-
-Most AI integrations start with one server and quickly grow into a tangle of request formats, auth quirks, and model-listing code.
-
-Scoville provides a stable, harness-friendly abstraction:
-
-- **One request/response model** for chat completions
-- **Provider registry** with selectable default provider
-- **Model discovery** per provider
-- **Auth status/login hooks** for servers that need credentials
-- **Built-in adapter** for any OpenAI-compatible server, plus local backend profiles
-- **Extensible traits** for custom or SDK-backed providers
+**Scoville** is a Rust library that gives your application one common interface for AI inference against local and remote OpenAI-compatible servers — built for harnesses, agents, desktop apps, and backend services that should not wire each server's quirks separately.
 
 ## Features
 
@@ -37,8 +20,8 @@ Scoville provides a stable, harness-friendly abstraction:
   - **OpenAI-compatible** (llama.cpp, Strata, Ollama, LM Studio, vLLM, proxies)
 - **Honest degradation** — when a provider has to adapt a request, it says so through `ChatResponse::warnings()` instead of quietly doing something different from what was asked
 - **Harness snapshot** — one serializable snapshot containing providers, models, and auth states
-- **Cost estimation** — `Client::register_pricing` is the whole setup (local servers have no per-token price to report), and `Client::estimate_cost` prices each response from those rates: the response already carries its provider and model. Cache rates are applied when the provider reports them, `None` when nothing is registered for the pair
-- **Context accounting** — `ContextGauge` takes the window your harness knows — it configured the local server — and the response's usage report, so no lookup table stands between a gauge and a measurement. Neither side invents a number: `None` when there is nothing measured
+- **Cost estimation** — register rates with `Client::register_pricing` (the whole setup — a local server has no price to report), and `Client::estimate_cost` prices each response from them. Unregistered pair → `None`, never `$0`
+- **Context accounting** — `ContextGauge` takes the window your harness configured and the response's usage report. Nothing measured → `None`
 - **Auth primitives** — `auth_status`, `login`, `logout` where supported
 - **Provider metadata** — capabilities, auth hints, base URL, display name
 - **Typed errors** — configuration, auth, provider, HTTP, and unsupported-capability errors
@@ -46,9 +29,7 @@ Scoville provides a stable, harness-friendly abstraction:
 
 ## Supported Providers
 
-| Provider | Built-in | Auth | Notes |
-|---|---:|---:|---|
-| OpenAI-compatible | ✅ | Optional | Works with local/remote servers exposing `/v1/chat/completions` (e.g. llama.cpp, Strata, Ollama, LM Studio, vLLM). |
+One built-in provider: **OpenAI-compatible** — any server exposing `/v1/chat/completions` (llama.cpp, Strata, Ollama, LM Studio, vLLM, proxies). Auth optional.
 
 ## Installation
 
@@ -74,9 +55,7 @@ All features below are implemented; the second column indicates whether a featur
 scoville = { version = "0.1.8", features = ["full"] }
 ```
 
-> **Version note:** `0.1.8` is a plain semver release. `scoville = "0.1"` matches any
-> `0.1.x` (`^0.1` semantics), so the minor pin is enough — the exact pin above just
-> names the version this README was written against.
+> `scoville = "0.1"` matches any `0.1.x`; the pin above just names the version this README was written against.
 
 ## Quick Start
 
@@ -109,44 +88,6 @@ async fn main() -> scoville::Result<()> {
 
     Ok(())
 }
-```
-
-## Usage Examples
-
-### Local Inference (llama.cpp / Strata / Ollama / LM Studio)
-
-```rust,no_run
-use scoville::{
-    providers::{OpenAiCompatibleConfig, OpenAiCompatibleProvider},
-    types::{ChatRequest, Message},
-    Client,
-};
-
-# async fn example() -> scoville::Result<()> {
-let mut client = Client::new();
-
-let llamacpp = OpenAiCompatibleProvider::new(
-    OpenAiCompatibleConfig::llamacpp("http://localhost:8080/v1")
-        .with_default_model("local-model"),
-)?;
-client.register_provider(llamacpp);
-
-// Strata (or any OpenAI-compatible server)
-// let strata = OpenAiCompatibleProvider::new(
-//     OpenAiCompatibleConfig::strata("http://localhost:8090/v1")
-//         .with_default_model("strata-model"),
-// )?;
-// client.register_provider(strata);
-
-let response = client
-    .chat(
-        Some("llamacpp"),
-        ChatRequest::new(vec![Message::user("Hello from local inference!")]),
-    )
-    .await?;
-
-println!("{}", response.text());
-# Ok(()) }
 ```
 
 ## Streaming (`streaming`)
@@ -287,10 +228,8 @@ The snapshot includes:
 
 `Client::estimate_cost` prices a response from rates you registered with
 `Client::register_pricing` — the whole setup, because a local server has no
-per-token price to report. A response already carries the provider and model it
-came back from, so there is nothing to name at the call site. Rates are USD per
-million tokens, including cache rates and long-context price tiers where your
-registration carries them.
+per-token price to report. Rates are USD per million tokens, cache rates and
+long-context tiers included where your registration carries them.
 
 ```rust,no_run
 # async fn example(client: &mut scoville::Client) -> scoville::Result<()> {
@@ -325,19 +264,14 @@ if let Some(cost) = client.estimate_cost(&resp) {
 # Ok(()) }
 ```
 
-`Client::resolve_pricing` reports the registered rates for a provider/model
-pair, so a UI can show what a call would cost before it spends anything.
-
-Responses carry cache buckets when the provider reports them (OpenAI-compatible
-`prompt_tokens_details.cached_tokens` — split out of `prompt_tokens` so the
-buckets never double-count). Models with no registered pricing, and tokenless
-responses, yield `None`, never a guessed number. For offline math,
-`scoville::calculate_cost` works on any `ModelPricing` + `Usage` pair.
-
-Streaming requests ask for the final `usage` chunk (`stream_options.include_usage`),
-so a streamed call carries tokens and prices like any other. A server that
-rejects the field can opt out with `OpenAiCompatibleConfig::without_stream_usage`;
-streamed calls then report no tokens and cost `None`.
+`Client::resolve_pricing` reports the registered rates for a provider/model pair,
+so a UI can show what a call would cost before it spends anything. Cache buckets
+are carried when the provider reports them (`prompt_tokens_details.cached_tokens`);
+models with no registered pricing and tokenless responses yield `None`, never a
+guessed number. For offline math, `scoville::calculate_cost` works on any
+`ModelPricing` + `Usage` pair. Streaming asks for the final `usage` chunk, so a
+streamed call prices like any other; a server that rejects the field can opt out
+with `OpenAiCompatibleConfig::without_stream_usage`.
 
 ### When there is no number
 
@@ -396,20 +330,11 @@ None
 # }
 ```
 
-`used` is the whole prompt the provider read, cache hits included — `Usage` keeps
-the buckets separate by convention, so `Usage::input_tokens` adds them back. A
-gauge built from `prompt_tokens` alone would understate a mostly-cached prompt by
-most of its size, which is exactly the prompt you were worried about running out
-of room. The reply is *not* counted, since it has not been sent yet;
-`room_for(reserve)` is how a caller holds space back for the answer it wants.
-
-Degradation matches the cost side: `None` for a zero window, and `None` for a
-response that reported no input tokens. A gauge reading 0% after a silent report
-would be a number nobody measured. Overshooting the window clamps to 100% rather
-than reading 140%.
-
-`list_models` passes each backend's listing through untouched — a model listed
-without a window keeps it blank, because filling it in would only be guessing.
+`used` is the whole prompt the provider read, cache hits included (`Usage::input_tokens`
+adds the buckets back). The reply is not counted yet; `room_for(reserve)` holds space
+back for the answer you want. Degradation matches the cost side: `None` for a zero
+window or a silent usage report, and overshooting clamps to 100%. `list_models` passes
+listings through untouched — a model without a declared window keeps it blank.
 
 ## Custom Provider / SDK Adapter
 
@@ -511,69 +436,44 @@ cargo run --example basic
 
 ## Project Status
 
-Scoville currently focuses on a clean, practical core:
-
-- unified chat requests/responses and SSE streaming
-- provider registry and routing
-- model listing
-- auth status/login primitives
-- local backend profiles, health checks, and discovery
-- an OpenAI-compatible provider adapter for local and remote servers
-
-Contributions and adapters for additional providers/SDKs are welcome.
+Scoville keeps a small, practical core: unified chat + streaming, a provider
+registry, local backend profiles, and the OpenAI-compatible adapter. Contributions
+and SDK adapters are welcome.
 
 ## Disclaimer
 
-### Experimental, independent, and at your own risk
-
-Scoville is an **experimental**, **independent** project. It is not an official
+**Experimental, independent, and at your own risk.** Scoville is not an official
 product of, and is not affiliated with, endorsed by, or certified by any company
-or project mentioned anywhere in this repository or its documentation —
-including OpenAI, Meta, Mistral, and the projects behind llama.cpp, Ollama,
-LM Studio, and vLLM. All product and brand names are the property of their
-respective owners and appear for identification purposes only.
+or project mentioned here — including OpenAI, Meta, Mistral, and the projects
+behind llama.cpp, Ollama, LM Studio, and vLLM. Brand names belong to their owners
+and appear for identification only.
 
-Scoville is provided **"as is", without warranty of any kind, express or
-implied** — see the [LICENSE](LICENSE) file for the full MIT terms.
+It is provided **"as is", without warranty of any kind** — see the
+[LICENSE](LICENSE) for the full MIT terms. No guarantee that anything works,
+works correctly, or keeps working — the API may break between any two versions,
+including patches. I am not liable for any damages, losses, or claims arising
+from its use, of any kind, in contract, tort, or otherwise; you assume the whole
+of any resulting cost, damage, or loss.
 
-- **No guarantees.** I make no guarantee that anything in this library works,
-  works correctly, works reliably, or works at all. Features may be incomplete,
-  change without notice, or be removed entirely. The API may break between any
-  two versions, including patch releases.
-- **No liability.** I am not liable for any damages, losses, or claims arising
-  from, or resulting from, the use of this library — including direct, indirect,
-  incidental, special, consequential, or punitive damages, loss of data, loss of
-  profits, provider charges, or business interruption — whether in an action of
-  contract, tort, or otherwise.
-- **Use at your own risk.** You use Scoville entirely at your own risk, and you
-  assume the whole of any resulting cost, damage, or loss.
+Scoville is a client library: it forwards requests to servers you point it at
+and returns whatever they return.
 
-Scoville is a client library. It forwards requests to third-party AI providers
-and local inference servers, and it returns whatever those services return.
+- **Model output is not accurate, safe, or appropriate by default** — models
+  hallucinate and produce confidently wrong answers; verify anything important
+  against a primary source. It is not medical, legal, financial, or any other
+  professional advice.
+- **You own your compliance** — the terms of service, rate limits, and
+  data-handling rules of every server you connect to, and the laws where you
+  run this. API keys you configure are yours to protect: do not commit, log, or
+  forward them.
+- **Local backends are unverified** — profiles for llama.cpp, Strata, Ollama,
+  LM Studio, and vLLM probe services you run yourself; health checks confirm
+  reachability, not trustworthiness. Requests you send may be billed — costs
+  and quotas are yours.
 
-- **Model output is not guaranteed to be accurate, safe, or appropriate.**
-  Language models hallucinate, misquote, and produce confidently wrong answers.
-  Verify anything important against a primary source.
-- **Not professional advice.** Output from Scoville is not medical, legal,
-  financial, security, or any other professional advice, and must not be used
-  as a substitute for a qualified professional.
-- **You own your compliance.** You are responsible for the terms of service, use
-  policies, rate limits, and data-handling rules of every server you connect
-  to, and for the laws and regulations that apply where you use this software.
-- **Credentials are yours to protect.** Any API keys you configure for a server
-  are yours to protect. Do not commit them, log them, or forward them to
-  untrusted endpoints.
-- **Local backends are unverified by default.** Profiles for llama.cpp, Strata,
-  Ollama, LM Studio, and vLLM probe services you run yourself. Health checks and
-  discovery confirm reachability, not correctness, safety, or trustworthiness of
-  a model or its weights.
-- **Costs are yours.** Requests you send may be billed by the provider. Review
-  your own quotas and spending limits.
-
-Do not use Scoville in high-risk contexts — including medical diagnosis,
-legal determinations, financial or employment decisions, critical
-infrastructure, or any situation where a failure could cause harm — without
-independent human review and appropriate safeguards.
+Do not use Scoville in high-risk contexts — medical diagnosis, legal
+determinations, financial or employment decisions, critical infrastructure —
+without independent human review and appropriate safeguards.
 
 ## License
 

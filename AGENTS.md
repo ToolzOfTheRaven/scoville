@@ -32,7 +32,7 @@ examples/basic.rs     required-features = ["native-providers"]
 examples/features.rs  required-features = ["full"]
 src/
   lib.rs              crate docs + re-exports (the public surface)
-  types.rs            unified ChatRequest/ChatResponse/Message/StreamEvent/ModelInfo/ThinkingBlock
+  types.rs            unified ChatRequest/ChatResponse/Message/StreamEvent/ModelInfo/ContextGauge
   provider.rs         traits: InferenceProvider, AuthProvider + ProviderInfo/LoginAction/AuthStatus
   client.rs           Client registry, routing, harness_snapshot, cost resolution
   cost.rs             ModelPricing/PriceTier/UsageCost + calculate_cost (pure math),
@@ -211,7 +211,7 @@ overrides it and errors with `ProviderNotFound` on an unknown id.
    validated headers, `error_from_response`) instead of per-provider copies, and
    redact any credential field with `redacted_debug!`.
 7. Handle `Content::Text` **and** `Content::Parts` on the way in, and system
-   messages separately if the API demands it (see `split_system_messages`).
+   messages separately if the API demands it.
 8. Unknown/provider-specific request fields go through `ChatRequest.extra`, not a
    new field on `ChatRequest`.
 9. Implement `chat_stream` only if the API streams; otherwise leave the default.
@@ -238,66 +238,42 @@ overrides it and errors with `ProviderNotFound` on an unknown id.
 - Tests that need a feature flag must be declared with `required-features` in
   `Cargo.toml`.
 
-### Resolved in 0.1.0-alpha.1 (do not reintroduce)
+### Invariants (do not reintroduce)
 
-Two feature-gating defects were fixed before the first alpha:
-
-- `examples/basic.rs` imported `scoville::providers::...` with no
-  `required-features`, so `cargo build --no-default-features --example basic`
-  failed with `unresolved import`. Its `[[example]]` entry now declares
-  `required-features = ["native-providers"]`.
-- `tracing` was declared in `Cargo.toml` with zero `tracing::` call sites in
-  `src/`, emitting an `unused dependency` warning for every downstream user.
-  It has been removed. If instrumentation comes back, re-add the dependency in
-  the same commit as its first call site — not before.
-
-**Invariant to preserve:** every `[[example]]` and `[[test]]` target touching a
-feature-gated item must declare the features it needs. Verify with the §3 matrix
-— note it uses `--all-targets`, which is what compiles examples and tests at
-all. A bare `cargo build --no-default-features` will *not* catch this, because
-it does not build examples or tests.
-
-### Resolved in 0.1.0-alpha.3 (do not reintroduce)
-
-- **`SseDecoder` buffers `Vec<u8>`, not `String`.** HTTP chunk boundaries fall
-  wherever the TCP stack stopped, so decoding each chunk on its own turns one
-  multi-byte character split across two chunks into two `U+FFFD` — in the visible
-  reply, the transcript and tool arguments. Newlines are ASCII, so a character can
-  never straddle a *line* boundary: buffer bytes, decode only complete lines.
-  `push(&str)` still exists and forwards to `push_bytes`, so do not remove it, but
-  a byte stream must call `push_bytes`. `sse_events` feeds raw bytes.
+- **Every `[[example]]` / `[[test]]` target touching feature-gated items declares
+  its `required-features`.** Verify with the §3 matrix — it uses `--all-targets`,
+  which is what compiles examples and tests at all; a bare
+  `cargo build --no-default-features` will *not* catch this.
+- **No dependency without a call site.** If instrumentation comes back, add
+  `tracing` in the same commit as its first `tracing::` call — not before.
+- **`SseDecoder` buffers `Vec<u8>`, not `String`.** Chunk boundaries fall where
+  the TCP stack stopped, so per-chunk decoding turns one split multi-byte
+  character into two `U+FFFD`. Newlines are ASCII, so a character never straddles
+  a line: buffer bytes, decode complete lines. `push(&str)` still exists and
+  forwards to `push_bytes` — do not remove it — but a byte stream must call
+  `push_bytes`. Lone `\r` line endings are accepted.
 - **Check the status *before* parsing the body.** Parsing first turns a 502 HTML
-  page into an opaque JSON parse error and throws away the status — the exact case
-  where the status is the diagnosis. All non-success paths go through
-  `error_from_response`, which reads the body under `MAX_ERROR_BODY_BYTES` (64 KiB)
-  using `Response::chunk`, so the cap holds even without reqwest's `stream` feature.
-- **Feature-gated tests are invisible to a default `cargo test`.** The decoder
-  lives behind `streaming`, so a green default run says nothing about it. Run
-  `cargo test --all-features` before believing a streaming change is verified.
-
-### Resolved in 0.1.0-alpha.5/6 (do not reintroduce)
-
+  page into an opaque JSON parse error and throws away the status — the exact
+  case where the status is the diagnosis. All non-success paths go through
+  `error::error_from_response`, which reads the body under
+  `MAX_ERROR_BODY_BYTES` (64 KiB) using `Response::chunk`.
 - **`Error::Http` carries a stable `String`, not a `reqwest::Error`** — the
-  variant reads the same across every transport. `From<reqwest::Error>` is kept;
-  all non-success paths go through `error::error_from_response` with a
-  per-provider message extractor, so a 502 HTML page never becomes an opaque
-  parse error and the status is never thrown away.
-- **URL joining owns the `/v1` dedup.** Joining a base that already ends in
-  `/v1` used to produce `/v1/v1/messages`; `providers::http`'s joiner handles
-  it. Do not string-concatenate provider base URLs by hand.
-- **The SSE decoder accepts lone `\r` line endings**, not just `\n` or `\r\n`.
+  variant reads the same across every transport; `From<reqwest::Error>` is kept.
+- **Feature-gated code stays feature-gated.** Tests behind `streaming` or
+  `local` are invisible to a default `cargo test` — run
+  `cargo test --all-features` before believing a change is verified. Helpers
+  reachable only from feature-gated callers (e.g. `ModelInfo::from_list_entry`)
+  stay `cfg`-gated, or they warn under `--no-default-features` combinations.
+- **URL joining owns the `/v1` dedup** in `providers::http`; never
+  string-concatenate provider base URLs by hand.
 - **No placeholder tool calls on index gaps.** OpenAI-compatible streams key
-  tool calls by index and skip holes; do not re-add gap-filling placeholders.
-- **Refreshed credentials persist atomically at 0600**, so a crash mid-write
-  cannot leave a half-written or world-readable credential file.
-- **Feature-gated helpers stay `cfg`-gated.** The consolidation helpers
-  (`rebrand_response`, `ModelInfo::from_list_entry`, the `providers::http`
-  imports, …) are only reachable from feature-gated callers; ungated, they warn
-  under `--no-default-features` combinations. The alpha.6 release exists solely
-  to close that gap — keep the matrix warning-free.
-- **`CHANGELOG.md` is local-only.** It left the repo tree in alpha.5 (now
-  gitignored); the GitHub release notes carry the history. Do not commit it
-  back, and do not assume it ships in the tarball (see §10).
+  tool calls by index and skip holes.
+- **If credential persistence ever returns**, write refreshed credentials
+  atomically at 0600 — a crash mid-write must not leave a half-written or
+  world-readable file.
+- **`CHANGELOG.md` is local-only** (gitignored). The GitHub release notes carry
+  the history; do not commit it back, and do not assume it ships in the tarball
+  (see §10).
 
 ---
 
@@ -346,15 +322,12 @@ it does not build examples or tests.
 
 Run these in order. Skipping step 3 is how a release ships broken.
 
-1. **Bump `version`** in `Cargo.toml`. Plain `X.Y.Z` — no pre-release suffixes;
-   the `-alpha.N` line ended at `v0.1.0-alpha.7`. For `0.x`, `scoville = "0.1"`
-   matches any `0.1.x` (`^0.1` semantics), so README snippets may pin the minor;
-   name the exact patch only when demoing a fix that landed in it.
+1. **Bump `version`** in `Cargo.toml`. Plain `X.Y.Z` — no pre-release suffixes.
+   For `0.x`, `scoville = "0.1"` matches any `0.1.x`, so README snippets may pin
+   the minor; name the exact patch only when demoing a fix that landed in it.
 2. **Write the release notes** — `CHANGELOG.md` is a local-only drafting
-   artifact (gitignored since alpha.5; untracked files never ship in the
-   tarball). Move entries out of `[Unreleased]` into a dated section, then
-   carry that section into the GitHub release notes — that is the history
-   users see.
+   artifact (gitignored). Move entries into a dated section, then carry that
+   section into the GitHub release notes — that is the history users see.
 3. **Run the full gate set.** All four must be clean:
    ```bash
    cargo fmt --check
