@@ -478,8 +478,9 @@ impl AuthProvider for AnthropicProvider {
                 // No Claude Code on this machine. Telling the user to install a
                 // CLI just to obtain a subscription token is a worse answer
                 // than running the OAuth flow ourselves — but only worth doing
-                // when a human is there to open the URL.
-                if settings.interactive {
+                // when a human is there to open the URL. The flow spawns no
+                // child, so `interactive` is not what decides this.
+                if settings.human_present {
                     return self.browser_login(settings.login_timeout).await;
                 }
                 return Ok(LoginAction::Instruction {
@@ -570,6 +571,40 @@ mod tests {
     use crate::cli_auth::now_ms;
     use reqwest::header::AUTHORIZATION;
     use serde_json::json;
+
+    /// Without the `claude` CLI the flow must not dead-end on an instruction
+    /// when someone is watching: that is the case where a URL is the only thing
+    /// that can actually sign the user in.
+    #[tokio::test]
+    async fn no_cli_offers_a_url_when_a_human_is_present() {
+        let provider = AnthropicProvider::new(
+            AnthropicConfig::default().with_cli_path("/nonexistent/claude"),
+        )
+        .expect("provider");
+
+        let human = LoginOptions {
+            interactive: false,
+            human_present: true,
+            extra: [("timeout_ms".to_owned(), serde_json::json!(200u64))].into(),
+        };
+        match provider.login(human).await.expect("browser login") {
+            LoginAction::DeviceCode { verification_url, .. } => {
+                assert!(verification_url.starts_with("https://"), "{verification_url}");
+            }
+            other => panic!("expected a verification URL, got {other:?}"),
+        }
+
+        // No human means nobody can act on a URL, so the instruction is right.
+        let headless = LoginOptions {
+            interactive: false,
+            human_present: false,
+            extra: BTreeMap::new(),
+        };
+        assert!(matches!(
+            provider.login(headless).await.expect("instruction"),
+            LoginAction::Instruction { .. }
+        ));
+    }
 
     /// A browser login has to yield the same credential shape a CLI import
     /// does, or `headers()` and the refresh path would not see it.

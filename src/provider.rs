@@ -273,8 +273,20 @@ pub enum AuthState {
 /// Options passed to a login flow.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LoginOptions {
-    /// If true, providers may open a browser or print a device-code URL.
+    /// If true, a provider may hand a spawned CLI the harness's stdin.
+    ///
+    /// This is about the *child process*, not the user: a harness holding the
+    /// terminal in raw mode must leave it false, or the CLI fights the input
+    /// editor for every keystroke. Use [`Self::human_present`] to say whether
+    /// someone is there to act on a URL.
     pub interactive: bool,
+    /// If true, a human is present and can act on a URL the flow returns.
+    ///
+    /// Browser and device-code flows need this and nothing else — they spawn no
+    /// child and read no stdin. Impplied by `interactive`, which used to mean
+    /// both things at once.
+    #[serde(default)]
+    pub human_present: bool,
     /// Provider-specific options.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,

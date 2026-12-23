@@ -514,8 +514,10 @@ pub fn first_string_in_objects(value: &serde_json::Value, keys: &[&str]) -> Opti
 
 /// Read login options commonly used by CLI-driven auth flows.
 pub struct CliLoginSettings {
-    /// Whether the flow may prompt the user or open a browser.
+    /// Whether a spawned CLI may inherit the harness's stdin.
     pub interactive: bool,
+    /// Whether a human is present to act on a URL the flow returns.
+    pub human_present: bool,
     /// Whether to spawn the CLI as a child process (default `true`).
     pub spawn: bool,
     /// Arguments to pass to the CLI, from `login_args` plus the flag shorthands.
@@ -584,6 +586,9 @@ impl CliLoginSettings {
 
         Self {
             interactive: options.interactive,
+            // `interactive` historically meant both, so it still implies a
+            // human is at the keyboard.
+            human_present: options.interactive || options.human_present,
             spawn,
             extra_args,
             host,
@@ -613,6 +618,31 @@ mod tests {
         assert_eq!(s.host, None);
         assert_eq!(s.login_timeout, Duration::from_secs(180));
         assert_eq!(s.poll_interval, Duration::from_millis(500));
+    }
+
+    /// The two flags are independent: `interactive` is about a child process's
+    /// stdin, `human_present` is about whether someone can act on a URL.
+    #[test]
+    fn a_human_may_be_present_without_inheriting_stdin() {
+        let options = LoginOptions {
+            interactive: false,
+            human_present: true,
+            extra: BTreeMap::new(),
+        };
+        let s = CliLoginSettings::from_options(&options, Duration::from_secs(180));
+        assert!(!s.interactive, "stdin must not be inherited");
+        assert!(s.human_present, "a URL still needs someone to open it");
+    }
+
+    #[test]
+    fn interactive_still_implies_a_human_is_at_the_keyboard() {
+        let options = LoginOptions {
+            interactive: true,
+            human_present: false,
+            extra: BTreeMap::new(),
+        };
+        let s = CliLoginSettings::from_options(&options, Duration::from_secs(180));
+        assert!(s.human_present);
     }
 
     #[test]
