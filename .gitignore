@@ -1,1 +1,6 @@
 /target
+
+# session artifacts — local only, never for the repo
+/CHANGELOG.md
+/REVIEW.md
+/PLAN.md
