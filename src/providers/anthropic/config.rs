@@ -1,3 +1,9 @@
+//! Anthropic settings: endpoints, defaults and the knobs that override them.
+//!
+//! Kept apart from [`super::auth`] so the credential logic can stay focused on
+//! resolving a token, while everything a caller configures lives here. The
+//! constants at the top are the protocol defaults Anthropic requires.
+
 use crate::redact::redacted_debug;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

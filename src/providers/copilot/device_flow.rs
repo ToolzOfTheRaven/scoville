@@ -5,8 +5,10 @@
 //! from the provider because it is GitHub's protocol, not Copilot's: nothing
 //! here knows about runtime state, credential storage or the chat API.
 
-use super::{COPILOT_USER_AGENT, exchange_error_message, http};
+use super::credentials::exchange_error_message;
+use super::wire::COPILOT_USER_AGENT;
 use crate::error::{Error, Result};
+use crate::providers::http;
 use std::time::Duration;
 
 /// GitHub's OAuth app id for the Copilot device flow.

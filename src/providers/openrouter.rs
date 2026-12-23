@@ -1,3 +1,10 @@
+//! OpenRouter: an OpenAI-compatible endpoint with attribution headers.
+//!
+//! A thin wrapper rather than a dialect of its own — it translates its config
+//! into an [`OpenAiCompatibleProvider`], adds the `HTTP-Referer` and `X-Title`
+//! headers OpenRouter ranks apps by, and rebrands responses so a harness sees
+//! `openrouter` rather than the inner provider id.
+
 use crate::redact::redacted_debug;
 #[cfg(feature = "streaming")]
 use crate::types::rebrand_event;
