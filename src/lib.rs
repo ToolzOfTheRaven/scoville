@@ -8,11 +8,14 @@
 //!
 //! ## Supported providers (built-in)
 //!
-//! - [`providers::OpenAiCompatibleProvider`] — any OpenAI-compatible `/v1/chat/completions` endpoint
+//! These live behind the `native-providers` feature, so they are named rather
+//! than linked: the links would break in a `--no-default-features` build.
+//!
+//! - `OpenAiCompatibleProvider` — any OpenAI-compatible `/v1/chat/completions` endpoint
 //!   (llama.cpp, Strata, Ollama, LM Studio, vLLM, proxies, etc.)
-//! - [`providers::AnthropicProvider`] — Anthropic Messages API
-//! - [`providers::OpenRouterProvider`] — OpenRouter (OpenAI-compatible, with attribution headers)
-//! - [`providers::CopilotProvider`] — GitHub Copilot (proxy mode, or external SDK adapter hook)
+//! - `AnthropicProvider` — Anthropic Messages API
+//! - `OpenRouterProvider` — OpenRouter (OpenAI-compatible, with attribution headers)
+//! - `CopilotProvider` — GitHub Copilot (proxy mode, or external SDK adapter hook)
 //!
 //! ## Reasoning / chain-of-thought
 //!
@@ -156,9 +159,8 @@ pub mod cli_auth;
 pub mod client;
 pub mod cost;
 pub mod error;
-/// Browser OAuth (PKCE) for subscription providers. It needs the HTTP client
-/// and the PKCE primitives, so it rides behind `native-providers` like the
-/// providers that use it.
+// The oauth module documents itself with `//!`; an outer doc here would shadow
+// those inner docs and break the intra-doc links inside them.
 #[cfg(feature = "native-providers")]
 pub mod oauth;
 pub mod provider;

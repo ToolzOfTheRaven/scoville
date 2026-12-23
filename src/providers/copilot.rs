@@ -110,7 +110,8 @@ impl CopilotConfig {
     /// Defer Copilot session management to an external SDK/adapter.
     ///
     /// Use this when your harness owns the Copilot lifecycle via `copilot-sdk`
-    /// and registers a [`CopilotSessionAdapter`] with the client.
+    /// and registers a `CopilotSessionAdapter` with the client. The trait lives
+    /// behind the `copilot` feature, so it is not linked from here.
     pub fn external() -> Self {
         Self {
             mode: CopilotMode::External,

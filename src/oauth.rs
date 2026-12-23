@@ -1,5 +1,8 @@
 //! Browser OAuth with PKCE for subscription providers.
 //!
+//! This module needs the HTTP client and the PKCE primitives, so it rides
+//! behind `native-providers` like the providers that use it.
+//!
 //! A Claude Pro/Max subscription has no API key to paste: the credential is an
 //! OAuth token obtained by sending a human to Anthropic's authorize page and
 //! catching the redirect on a loopback port. This module implements that flow
@@ -114,7 +117,7 @@ pub struct OAuthTokens {
     pub access_token: String,
     /// Present on the first exchange; a refresh may rotate it.
     pub refresh_token: Option<String>,
-    /// Absolute Unix-ms expiry, already pulled in by [`EXPIRY_SKEW_MS`].
+    /// Absolute Unix-ms expiry, already pulled in by the refresh skew.
     pub expires_at_ms: u64,
 }
 
