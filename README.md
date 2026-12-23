@@ -64,14 +64,6 @@ scoville = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
-For local development in this repository:
-
-```toml
-[dependencies]
-scoville = { path = "../OpenInferenceAPI" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-```
-
 ### Feature Flags
 
 All features below are implemented; the second column indicates whether a feature is enabled by default or must be opted into.
