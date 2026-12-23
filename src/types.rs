@@ -497,6 +497,75 @@ mod tests {
         assert_eq!(req.max_tokens, Some(128));
         assert_eq!(req.extra.get("foo"), Some(&serde_json::json!(true)));
     }
+
+    #[test]
+    fn input_tokens_adds_the_cache_buckets_back() {
+        // The buckets are kept separate by convention, so the window occupancy is
+        // their sum — a gauge built from `prompt_tokens` alone would understate a
+        // mostly-cached prompt by most of its size.
+        let usage = Usage {
+            prompt_tokens: Some(200),
+            completion_tokens: Some(50),
+            total_tokens: Some(250),
+            cache_read_tokens: Some(800),
+            cache_write_tokens: Some(1_000),
+        };
+        assert_eq!(usage.input_tokens(), 2_000);
+        assert_eq!(Usage::default().input_tokens(), 0);
+    }
+
+    #[test]
+    fn gauge_reports_what_is_left_of_the_window() {
+        let usage = Usage {
+            prompt_tokens: Some(250),
+            cache_read_tokens: Some(750),
+            ..Usage::default()
+        };
+        let gauge = ContextGauge::new(1_000, &usage).expect("gauge");
+        assert_eq!(gauge.window(), 1_000);
+        assert_eq!(gauge.used(), 1_000);
+        assert_eq!(gauge.remaining(), 0);
+        assert!((gauge.fraction() - 1.0).abs() < 1e-12);
+        assert!(!gauge.fits(1));
+
+        let half = ContextGauge::new(
+            1_000,
+            &Usage {
+                prompt_tokens: Some(500),
+                ..Usage::default()
+            },
+        )
+        .expect("gauge");
+        assert_eq!(half.remaining(), 500);
+        assert!(half.fits(500));
+        assert!(!half.fits(501));
+        assert_eq!(half.room_for(200), 300);
+    }
+
+    #[test]
+    fn gauge_degrades_instead_of_panicking() {
+        let usage = Usage {
+            prompt_tokens: Some(10),
+            ..Usage::default()
+        };
+        // A zero window has no fraction, and a silent report has nothing to
+        // measure: both are `None`, never a divide-by-zero or a fake 0%.
+        assert_eq!(ContextGauge::new(0, &usage), None);
+        assert_eq!(ContextGauge::new(1_000, &Usage::default()), None);
+
+        // Overshooting the published window clamps rather than reading 140%.
+        let over = ContextGauge::new(
+            100,
+            &Usage {
+                prompt_tokens: Some(500),
+                ..Usage::default()
+            },
+        )
+        .expect("gauge");
+        assert_eq!(over.remaining(), 0);
+        assert!((over.fraction() - 1.0).abs() < 1e-12);
+        assert_eq!(over.room_for(50), 0);
+    }
 }
 
 /// Requested response format.
@@ -546,6 +615,110 @@ pub struct Usage {
     /// Input tokens written into the provider's prompt cache (usually dearer).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<u32>,
+}
+
+impl Usage {
+    /// Input tokens the provider read to answer this call, cache hits included.
+    ///
+    /// This is the number that occupies the context window, not
+    /// [`Self::prompt_tokens`] alone: the buckets above are kept separate by
+    /// convention, so the cached portion has to be added back to see what the
+    /// model actually took in. Saturating, because a provider reporting
+    /// overlapping buckets must not wrap around into a tiny number.
+    pub fn input_tokens(&self) -> u32 {
+        self.prompt_tokens
+            .unwrap_or(0)
+            .saturating_add(self.cache_read_tokens.unwrap_or(0))
+            .saturating_add(self.cache_write_tokens.unwrap_or(0))
+    }
+}
+
+/// Context limits a model publishes: how much it can take in, and how much it
+/// may answer with.
+///
+/// Both optional. A source that lists a window without an output ceiling — or
+/// the reverse — keeps the gap rather than inventing a number, and
+/// [`Self::is_empty`] says when there is nothing here to report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelLimits {
+    /// Tokens the model accepts in one request, prompt included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    /// Tokens the model may generate in one response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+}
+
+impl ModelLimits {
+    /// Whether the source published neither limit.
+    pub const fn is_empty(&self) -> bool {
+        self.context_window.is_none() && self.max_output_tokens.is_none()
+    }
+}
+
+/// How much of a model's context window one call occupies.
+///
+/// Built from a [`Usage`] report and the window the catalog (or the harness)
+/// knows for that model. It answers the question a harness asks between turns —
+/// "how full is this conversation" — without re-deriving the arithmetic.
+///
+/// `used` is [`Usage::input_tokens`]: the whole prompt the provider read, cache
+/// hits included. The reply is *not* counted, because it has not been sent yet;
+/// [`Self::room_for`] is how a caller reserves space for the answer it wants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextGauge {
+    window: u32,
+    used: u32,
+}
+
+impl ContextGauge {
+    /// A gauge for `window` tokens of which `usage` occupies `used`.
+    ///
+    /// `None` when the window is zero — a window of nothing has no fraction to
+    /// report, and dividing by it would panic rather than degrade — or when the
+    /// report carries no input tokens, which means the provider stayed quiet
+    /// rather than that the call was empty. A gauge reading 0% after a silent
+    /// response would be a number nobody measured.
+    pub fn new(window: u32, usage: &Usage) -> Option<Self> {
+        ((window > 0) && usage.input_tokens() > 0).then_some(Self {
+            window,
+            used: usage.input_tokens(),
+        })
+    }
+
+    /// Tokens the model accepts in one request.
+    pub fn window(&self) -> u32 {
+        self.window
+    }
+
+    /// Input tokens this call occupied.
+    pub fn used(&self) -> u32 {
+        self.used
+    }
+
+    /// Tokens still free, saturating at zero once a call overshoots its window.
+    pub fn remaining(&self) -> u32 {
+        self.window.saturating_sub(self.used)
+    }
+
+    /// Share of the window in use, `0.0`..=`1.0`.
+    ///
+    /// Clamped: a provider that counts more than the published window is an
+    /// over-limit call, and a gauge reading 140% would be a bug in the gauge.
+    pub fn fraction(&self) -> f64 {
+        (self.used as f64 / self.window as f64).min(1.0)
+    }
+
+    /// Whether `tokens` more input still fits alongside what this call used.
+    pub fn fits(&self, tokens: u32) -> bool {
+        self.remaining() >= tokens
+    }
+
+    /// How many tokens of reply fit in what is left, after `reserve` is held
+    /// back for overhead such as tool schemas.
+    pub fn room_for(&self, reserve: u32) -> u32 {
+        self.remaining().saturating_sub(reserve)
+    }
 }
 
 /// Unified non-streaming response.

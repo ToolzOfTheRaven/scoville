@@ -1,8 +1,11 @@
-//! Built-in price catalog for the providers scoville implements.
+//! Built-in model catalog for the providers scoville implements.
 //!
 //! The numbers are derived from the pi-ai provider catalog, not typed by hand,
 //! so prices track a catalog that someone else maintains. `src/prices.json`
 //! records its own `source`, `pi_version` and `generated_at`.
+//!
+//! Each entry carries what the source publishes about a model: its rates and,
+//! where the source lists them, its context limits ([`ModelLimits`]).
 //!
 //! The point of this module is that callers do not have to name a model to get a
 //! cost. [`Client::estimate_cost`](crate::Client::estimate_cost) already holds a
@@ -16,6 +19,7 @@
 //! and returning zero would be a lie.
 
 use crate::cost::ModelPricing;
+use crate::types::ModelLimits;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -34,11 +38,29 @@ pub struct CatalogMeta {
     pub generated_at: Option<String>,
 }
 
+/// One catalog entry: what the source says about a model.
+#[derive(Debug, Deserialize)]
+struct CatalogEntry {
+    pricing: ModelPricing,
+    context_window: Option<u32>,
+    max_output_tokens: Option<u32>,
+}
+
+impl CatalogEntry {
+    /// The context limits this entry publishes.
+    fn limits(&self) -> ModelLimits {
+        ModelLimits {
+            context_window: self.context_window,
+            max_output_tokens: self.max_output_tokens,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct CatalogFile {
     #[serde(flatten)]
     meta: CatalogMeta,
-    providers: BTreeMap<String, BTreeMap<String, ModelPricing>>,
+    providers: BTreeMap<String, BTreeMap<String, CatalogEntry>>,
 }
 
 fn catalog() -> &'static CatalogFile {
@@ -150,26 +172,46 @@ impl CatalogMeta {
 /// rather than to whichever entry the map happened to visit first. Scoville
 /// never invents a price.
 pub fn lookup(provider: &str, model: &str) -> Option<ModelPricing> {
+    resolve(provider, model, |entry| entry.pricing.clone())
+}
+
+/// Look up the context limits the catalog publishes for a (provider, model) pair.
+///
+/// `None` when the pair is unknown, and also when the entry carries no limits:
+/// a model the source describes without a window has no window to report, and an
+/// empty [`ModelLimits`] would only invite a harness to divide by zero.
+///
+/// Matching follows [`lookup`] exactly — exact id first, then normalization, and
+/// a normalized id resolves only when every entry it lands on agrees.
+pub fn limits(provider: &str, model: &str) -> Option<ModelLimits> {
+    resolve(provider, model, CatalogEntry::limits).filter(|limits| !limits.is_empty())
+}
+
+/// Resolve one field of a catalog entry, applying the matching rules above.
+fn resolve<T>(provider: &str, model: &str, pick: impl Fn(&CatalogEntry) -> T) -> Option<T>
+where
+    T: PartialEq,
+{
     let providers = &catalog().providers;
     let models = providers.get(provider)?;
 
-    // An exact id keeps its own listed rate, whatever its siblings cost.
+    // An exact id keeps its own listed values, whatever its siblings carry.
     if let Some(hit) = models.get(model) {
-        return Some(hit.clone());
+        return Some(pick(hit));
     }
 
     let normalized = normalize(model);
     let mut matches = models
         .iter()
         .filter(|(key, _)| normalize(key) == normalized)
-        .map(|(_, pricing)| pricing);
+        .map(|(_, entry)| pick(entry));
 
     let first = matches.next()?;
-    // Ambiguous normalization: agree on price or say nothing.
+    // Ambiguous normalization: agree on the field or say nothing.
     if matches.any(|other| other != first) {
         return None;
     }
-    Some(first.clone())
+    Some(first)
 }
 
 /// Every model id the catalog prices for one provider, sorted.
@@ -299,5 +341,55 @@ mod tests {
         let pricing = lookup("anthropic", "claude-haiku-4-5").expect("priced");
         assert!(pricing.cache_read.is_some(), "cache rate should be present");
         assert!(pricing.cache_write.is_some());
+    }
+
+    #[test]
+    fn catalog_publishes_context_limits_for_the_models_that_have_them() {
+        let limits = limits("anthropic", "claude-fable-5").expect("limits");
+        assert_eq!(limits.context_window, Some(1_000_000));
+        assert_eq!(limits.max_output_tokens, Some(128_000));
+        assert!(!limits.is_empty());
+    }
+
+    #[test]
+    fn limits_follow_the_same_matching_rules_as_prices() {
+        // Normalization must not cost the limits: an alias resolves to the same
+        // window the exact id does.
+        let exact = limits("anthropic", "claude-fable-5").expect("limits");
+        for alias in [
+            "~claude-fable-5",
+            "CLAUDE-FABLE-5",
+            "claude-fable-5-20260101",
+        ] {
+            assert_eq!(
+                limits("anthropic", alias),
+                Some(exact),
+                "{alias} should match"
+            );
+        }
+        // And an unknown pair has no limits to report.
+        assert_eq!(limits("anthropic", "not-a-model"), None);
+        assert_eq!(limits("llamacpp", "llama3"), None);
+    }
+
+    #[test]
+    fn limits_are_never_reported_empty() {
+        // The guard `limits()` applies: every model it answers for carries at
+        // least one limit, so no caller ever receives a struct whose window is
+        // `None` and then divides by it. Checked across the whole catalog rather
+        // than one hand-picked model.
+        let mut checked = 0;
+        for provider in providers() {
+            for model in models_for(provider) {
+                if let Some(limits) = limits(provider, model) {
+                    assert!(
+                        !limits.is_empty(),
+                        "{provider}/{model} reported empty limits"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0, "the catalog should publish some limits");
     }
 }

@@ -109,6 +109,32 @@
 //! # }
 //! ```
 //!
+//! ## Context window
+//!
+//! The same catalog publishes each model's context limits, so a harness can
+//! measure how full a conversation is without naming anything: the response
+//! carries its provider and model, and [`Client::context_gauge`] reads the
+//! window from there. [`Client::model_limits`] answers for a pair directly, and
+//! [`Client::list_models`] fills in a window a backend left blank.
+//!
+//! ```no_run
+//! # fn between_turns(client: &scoville::Client, resp: &scoville::ChatResponse) -> Option<String> {
+//! // `used` counts the whole prompt the provider read, cache hits included:
+//! // the buckets are kept separate by convention, so `prompt_tokens` alone
+//! // would understate a mostly-cached prompt.
+//! let gauge = client.context_gauge(resp)?;
+//! if !gauge.fits(4_000) {
+//!     return Some(format!("{} left of {}", gauge.remaining(), gauge.window()));
+//! }
+//! None
+//! # }
+//! ```
+//!
+//! Like the cost side, it degrades instead of inventing: `None` for a model the
+//! catalog does not cover, and `None` for a response that reported no input
+//! tokens — a gauge reading 0% after a silent report would be a number nobody
+//! measured.
+//!
 //! ## Quick start
 //!
 //! ```no_run
@@ -180,7 +206,7 @@ pub use provider::{
 #[cfg(feature = "streaming")]
 pub use streaming::{EventStream, SseDecoder, SseEvent, sse_events};
 pub use types::{
-    ChatRequest, ChatResponse, Content, ContentPart, FinishReason, Message, ModelCapability,
-    ModelInfo, RESPONSE_WARNINGS_KEY, Reasoning, ReasoningEffort, ResponseFormat, Role,
-    StreamEvent, ThinkingBlock, ToolCall, ToolChoice, ToolDefinition, Usage,
+    ChatRequest, ChatResponse, Content, ContentPart, ContextGauge, FinishReason, Message,
+    ModelCapability, ModelInfo, ModelLimits, RESPONSE_WARNINGS_KEY, Reasoning, ReasoningEffort,
+    ResponseFormat, Role, StreamEvent, ThinkingBlock, ToolCall, ToolChoice, ToolDefinition, Usage,
 };

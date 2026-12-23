@@ -37,7 +37,7 @@ src/
   client.rs           Client registry, routing, harness_snapshot, cost resolution
   cost.rs             ModelPricing/PriceTier/UsageCost + calculate_cost (pure math),
                       CostGap (why a call went unpriced), CostLedger (session total)
-  catalog.rs          built-in price catalog lookup (src/prices.json)
+  catalog.rs          built-in model catalog lookup: prices + context limits
   prices.json         derived data from the pi-ai provider catalog — not hand-tuned
   error.rs            Error enum (thiserror) + Result alias + error_from_response/json_message
   streaming.rs        SSE decoder (feature = streaming)
@@ -334,11 +334,13 @@ it does not build examples or tests.
 - Do not hand-tune individual prices in `src/prices.json`. It is derived data
   from the pi-ai provider catalog (the file carries `source`, `pi_version` and
   `generated_at`), so a one-off edit is silently undone by the next refresh —
-  fix it upstream or regenerate from the catalog. The generator that produced it
-  is no longer in the tree; recover it from history with
-  `git show <commit>:scripts/gen_price_catalog.py`. It ships in the crate tarball
-  because `catalog.rs` pulls it in with `include_str!` — check
-  `cargo package --list` if you move it.
+  fix it upstream or regenerate from the catalog. The generator lives at
+  `scripts/gen_price_catalog.py` (reads the installed pi-ai catalog under
+  `~/.pi/agent/install/releases/<v>/node_modules/@earendil-works/pi-ai/dist/providers/data`)
+  and writes both `src/prices.json` and its `generated_at`. Commit it with any
+  data refresh. It ships in the crate tarball because cargo includes every
+  non-ignored file — `catalog.rs` only `include_str!`s the JSON, not the script,
+  so check `cargo package --list` if you move or ignore it.
 - Do not price a router alias (`openrouter/auto`, `openrouter/fusion`, …) at
   zero. Its cost depends on the model it dispatches to, so the honest answer is
   `None`, not `$0`. Genuinely free models (`:free`) keep their real zero.
@@ -355,6 +357,8 @@ it does not build examples or tests.
 | Local server discovery | `src/providers/local.rs` |
 | Public API change | `src/lib.rs` re-exports + README + doctest |
 | Prices / cost estimation | `src/cost.rs` (math), `src/catalog.rs` (lookup), `src/prices.json` (data) |
+| Context limits / window gauge | `src/types.rs` (`ModelLimits`, `ContextGauge`), `src/catalog.rs::limits`, `src/client.rs::context_gauge` |
+| Refreshing catalog data | `scripts/gen_price_catalog.py` — regenerate, never hand-edit `prices.json` |
 | Wire-format bug | the `build_*_body` / `parse_*_response` fns + `providers/http.rs`, then `tests/common/mod.rs` |
 | Feature-flag breakage | `Cargo.toml` + the matrix in §3 |
 | Cutting a release | §10 below |

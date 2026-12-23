@@ -16,7 +16,7 @@ use crate::{
     provider::{
         AuthProvider, AuthStatus, InferenceProvider, LoginAction, LoginOptions, ProviderInfo,
     },
-    types::{ChatRequest, ChatResponse, ModelInfo},
+    types::{ChatRequest, ChatResponse, ContextGauge, ModelInfo, ModelLimits},
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -147,11 +147,17 @@ impl Client {
 
     /// Get a provider by id or the default provider.
     pub fn provider_or_default(&self, id: Option<&str>) -> Result<Arc<dyn InferenceProvider>> {
-        let id = id
-            .map(|s| s.to_owned())
+        self.provider(&self.provider_id_or_default(id)?)
+    }
+
+    /// The id a caller named, or the default provider's.
+    ///
+    /// Returned as a `String` because callers that act on the listing — filling
+    /// in catalog limits, say — need the id, not just the provider behind it.
+    fn provider_id_or_default(&self, id: Option<&str>) -> Result<String> {
+        id.map(str::to_owned)
             .or_else(|| self.default_provider.clone())
-            .ok_or_else(|| Error::Config("no provider registered".to_owned()))?;
-        self.provider(&id)
+            .ok_or_else(|| Error::Config("no provider registered".to_owned()))
     }
 
     /// Provider metadata for UIs.
@@ -160,15 +166,24 @@ impl Client {
     }
 
     /// List models for a provider (or default).
+    ///
+    /// Models the provider lists without a context window get the catalog's, so
+    /// a picker has a number to show when the backend has none.
     pub async fn list_models(&self, provider: Option<&str>) -> Result<Vec<ModelInfo>> {
-        self.provider_or_default(provider)?.list_models().await
+        let id = self.provider_id_or_default(provider)?;
+        let models = self.provider(&id)?.list_models().await?;
+        Ok(self.with_catalog_limits(&id, models))
     }
 
     /// List models from all providers. Errors are returned per-provider.
     pub async fn list_all_models(&self) -> Vec<(String, Result<Vec<ModelInfo>>)> {
         let mut out = Vec::new();
         for (id, provider) in &self.providers {
-            out.push((id.clone(), provider.list_models().await));
+            let models = provider.list_models().await;
+            out.push((
+                id.clone(),
+                models.map(|models| self.with_catalog_limits(id, models)),
+            ));
         }
         out
     }
@@ -247,6 +262,49 @@ impl Client {
         })
     }
 
+    /// Context limits the catalog publishes for a (provider, model) pair.
+    ///
+    /// `None` when the pair is unknown or the source lists no limits. A harness
+    /// that knows better — a local server's configured window, say — builds a
+    /// [`ContextGauge`] from its own number instead.
+    pub fn model_limits(&self, provider: &str, model: &str) -> Option<ModelLimits> {
+        catalog::limits(provider, model)
+    }
+
+    /// How much of the model's context window a response occupied.
+    ///
+    /// The window comes from the catalog for the response's own provider and
+    /// model, so — like [`Self::estimate_cost`] — the caller names nothing.
+    /// `None` when the catalog publishes no window for that model, or when the
+    /// response reported no input tokens at all.
+    ///
+    /// [`Self::cost_gap`] is the cost-side analogue: both answers degrade to
+    /// `None` rather than inventing a number.
+    pub fn context_gauge(&self, response: &ChatResponse) -> Option<ContextGauge> {
+        let limits = self
+            .model_limits(&response.provider, &response.model)?
+            .context_window?;
+        ContextGauge::new(limits, &response.usage)
+    }
+
+    /// Fill in catalog context limits for models the provider listed without them.
+    ///
+    /// A provider's own number wins: this only fills gaps, so a backend that
+    /// reports a window is never overridden by a catalog that disagrees.
+    fn with_catalog_limits(&self, provider: &str, models: Vec<ModelInfo>) -> Vec<ModelInfo> {
+        models
+            .into_iter()
+            .map(|mut info| {
+                if info.context_window.is_none() {
+                    info.context_window = self
+                        .model_limits(provider, &info.id)
+                        .and_then(|limits| limits.context_window);
+                }
+                info
+            })
+            .collect()
+    }
+
     /// Query auth status for a provider that supports it.
     pub async fn auth_status(&self, provider: &str) -> Result<AuthStatus> {
         let auth = self.auth.get(provider).cloned().ok_or_else(|| {
@@ -277,7 +335,11 @@ impl Client {
         for (id, provider) in &self.providers {
             models.insert(
                 id.clone(),
-                provider.list_models().await.map_err(|e| e.to_string()),
+                provider
+                    .list_models()
+                    .await
+                    .map_err(|e| e.to_string())
+                    .map(|models| self.with_catalog_limits(id, models)),
             );
         }
         let mut auth = BTreeMap::new();
@@ -454,6 +516,83 @@ mod tests {
         let client = Client::new();
         // Local backends have no catalog entry: honesty over a convenient zero.
         assert_eq!(client.resolve_pricing("ollama", "llama3"), None);
+        assert_eq!(client.model_limits("ollama", "llama3"), None);
+    }
+
+    /// The gauge reads the window out of the catalog for the response's own
+    /// model, so a harness measures context occupancy without naming anything.
+    #[test]
+    fn context_gauge_comes_from_the_catalog_without_setup() {
+        let client = Client::new();
+        let response = ChatResponse {
+            provider: "anthropic".into(),
+            model: "claude-fable-5".into(),
+            message: Message::assistant("ok"),
+            finish_reason: Some(FinishReason::Stop),
+            usage: Usage {
+                prompt_tokens: Some(250_000),
+                cache_read_tokens: Some(750_000),
+                ..Usage::default()
+            },
+            raw: None,
+        };
+
+        let gauge = client.context_gauge(&response).expect("gauge");
+        assert_eq!(gauge.window(), 1_000_000);
+        // Cached tokens occupy the window even though they bill at a discount.
+        assert_eq!(gauge.used(), 1_000_000);
+        assert!((gauge.fraction() - 1.0).abs() < 1e-12);
+
+        // A model the catalog does not know has no window to measure against.
+        let unknown = ChatResponse {
+            model: "not-in-the-catalog".into(),
+            ..response
+        };
+        assert_eq!(client.context_gauge(&unknown), None);
+    }
+
+    /// Listings get the catalog's window only where the provider left a gap: a
+    /// backend that reports its own number is never overridden.
+    #[tokio::test]
+    async fn listings_fill_gaps_but_keep_what_the_provider_said() {
+        struct Listing;
+
+        #[async_trait]
+        impl InferenceProvider for Listing {
+            fn id(&self) -> &str {
+                "anthropic"
+            }
+            async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+                Ok(vec![
+                    ModelInfo {
+                        id: "claude-fable-5".into(),
+                        display_name: None,
+                        context_window: None,
+                        capabilities: vec![],
+                        owned_by: None,
+                        raw: None,
+                    },
+                    ModelInfo {
+                        id: "claude-haiku-4-5".into(),
+                        display_name: None,
+                        context_window: Some(123_456),
+                        capabilities: vec![],
+                        owned_by: None,
+                        raw: None,
+                    },
+                ])
+            }
+            async fn chat(&self, _request: ChatRequest) -> Result<ChatResponse> {
+                unreachable!("listing test never chats")
+            }
+        }
+
+        let mut client = Client::new();
+        client.register_provider(Listing);
+        let models = client.list_models(None).await.expect("models");
+
+        assert_eq!(models[0].context_window, Some(1_000_000));
+        assert_eq!(models[1].context_window, Some(123_456));
     }
 }
 

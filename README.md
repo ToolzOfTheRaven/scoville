@@ -43,6 +43,7 @@ Scoville provides a stable, harness-friendly abstraction:
 - **Honest degradation** — when a provider has to adapt a request (drop `temperature` under extended thinking, clamp a thinking budget, truncate stop sequences), it says so through `ChatResponse::warnings()` instead of quietly doing something different from what was asked
 - **Harness snapshot** — one serializable snapshot containing providers, models, and auth states
 - **Cost estimation** — a built-in price catalog for the built-in providers (512 models across Anthropic, OpenRouter, Copilot, OpenAI) means `Client::estimate_cost` works with no setup: the response already carries its provider and model. Cache rates and long-context tiers are applied when known, `None` when nothing covers the pair
+- **Context accounting** — the same catalog publishes context limits, so `Client::context_gauge` reports how full a conversation is and `list_models` fills in windows a backend left blank. Neither invents a number: `None` when the source publishes nothing
 - **Auth primitives** — `auth_status`, `login`, `logout` where supported
 - **Provider metadata** — capabilities, auth hints, base URL, display name
 - **Typed errors** — configuration, auth, provider, HTTP, and unsupported-capability errors
@@ -542,11 +543,45 @@ format!("${:.4} over {} calls ({} unpriced)", ledger.total(), ledger.priced_call
 # }
 ```
 
+### Context window
+
+The catalog carries what the source publishes about a model beyond its rates: its
+context window and output ceiling. `Client::model_limits` reads them for a pair,
+and `Client::context_gauge` turns a response into a gauge — again with nothing to
+name, because the response already carries its provider and model:
+
+```rust,no_run
+# fn between_turns(client: &scoville::Client, resp: &scoville::ChatResponse) -> Option<String> {
+let gauge = client.context_gauge(resp)?;
+if !gauge.fits(4_000) {
+    return Some(format!("{}% full, {} left", (gauge.fraction() * 100.0) as u32, gauge.remaining()));
+}
+None
+# }
+```
+
+`used` is the whole prompt the provider read, cache hits included — `Usage` keeps
+the buckets separate by convention, so `Usage::input_tokens` adds them back. A
+gauge built from `prompt_tokens` alone would understate a mostly-cached prompt by
+most of its size, which is exactly the prompt you were worried about running out
+of room. The reply is *not* counted, since it has not been sent yet;
+`room_for(reserve)` is how a caller holds space back for the answer it wants.
+
+Degradation matches the cost side: `None` for a model the catalog does not cover,
+and `None` for a response that reported no input tokens. A gauge reading 0% after
+a silent report would be a number nobody measured. Overshooting the published
+window clamps to 100% rather than reading 140%.
+
+`list_models` fills in `context_window` for models a backend lists without one,
+so a picker has a number to show. The provider's own value always wins — the
+catalog only fills gaps, never overrides.
+
 ### Where the prices come from
 
 The rates in `src/prices.json` are derived from the pi-ai provider catalog, not
 typed by hand — the file records its `source`, `pi_version` and `generated_at`,
-so you can always tell how current it is.
+so you can always tell how current it is. Context limits come from the same
+snapshot.
 
 Only chat models with a published cost are included. Image and classifier models
 are skipped because Scoville does chat calls, and router aliases (`openrouter/auto`,
@@ -556,8 +591,8 @@ keep their real zero. Local backends (llama.cpp, Ollama, vLLM, …) are absent f
 the same reason: there is no per-token price to report.
 
 Model ids are matched exactly first. Normalization (case, `~`, release dates) is
-only a fallback, and only when every entry it matches agrees on price — dated
-snapshots do not always share their base model's rate.
+only a fallback, and only when every entry it matches agrees — dated snapshots do
+not always share their base model's rate, and not always its window either.
 
 ## Custom Provider / SDK Adapter
 
