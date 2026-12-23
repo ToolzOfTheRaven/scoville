@@ -8,6 +8,7 @@
 use crate::redact::redacted_debug;
 use crate::{Error, LoginOptions, Result};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, RwLock},
@@ -42,6 +43,10 @@ redacted_debug!(CliCredential {
 });
 
 impl CliCredential {
+    /// Start a credential from a token and where it was found.
+    ///
+    /// Expiry, refresh token, user and endpoint stay unset until the caller
+    /// discovers them; see the `with_*` builders.
     pub fn new(token: impl Into<String>, source: impl Into<String>) -> Self {
         Self {
             token: token.into(),
@@ -59,32 +64,43 @@ impl CliCredential {
             .is_some_and(|expires_at| expires_at <= now_ms() + 60_000)
     }
 
+    /// Record the expiry as Unix milliseconds.
     pub fn with_expiry_ms(mut self, expires_at_ms: u64) -> Self {
         self.expires_at_ms = Some(expires_at_ms);
         self
     }
 
+    /// Record the expiry as Unix seconds, converting to milliseconds.
+    ///
+    /// Saturates rather than overflowing, so a garbage expiry from a CLI cannot
+    /// wrap into a date that looks valid.
     pub fn with_expiry_secs(mut self, expires_at_secs: u64) -> Self {
         self.expires_at_ms = Some(expires_at_secs.saturating_mul(1000));
         self
     }
 
+    /// Attach a refresh token, when the CLI's credential store exposes one.
     pub fn with_refresh_token(mut self, token: impl Into<String>) -> Self {
         self.refresh_token = Some(token.into());
         self
     }
 
+    /// Attach the user or subscription label reported by the CLI.
     pub fn with_user(mut self, user: impl Into<String>) -> Self {
         self.user = Some(user.into());
         self
     }
 
+    /// Attach an API endpoint discovered with the token (e.g. Copilot `proxy-ep`).
     pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
         self.endpoint = Some(endpoint.into());
         self
     }
 }
 
+/// Current Unix time in milliseconds, or `0` if the system clock is before
+/// the epoch. Callers comparing against [`CliCredential::expires_at_ms`] treat
+/// `0` as "no usable clock", never as a real instant.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -111,12 +127,16 @@ pub fn env_var(name: &str) -> Option<String> {
 /// Captured output of a CLI invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliOutput {
+    /// Exit status, or `None` when the process could not be started at all.
     pub status: Option<i32>,
+    /// Captured standard output.
     pub stdout: String,
+    /// Captured standard error.
     pub stderr: String,
 }
 
 impl CliOutput {
+    /// True when the process ran and exited with status 0.
     pub fn success(&self) -> bool {
         self.status == Some(0)
     }
@@ -494,21 +514,50 @@ pub fn first_string_in_objects(value: &serde_json::Value, keys: &[&str]) -> Opti
 
 /// Read login options commonly used by CLI-driven auth flows.
 pub struct CliLoginSettings {
+    /// Whether the flow may prompt the user or open a browser.
     pub interactive: bool,
+    /// Whether to spawn the CLI as a child process (default `true`).
     pub spawn: bool,
+    /// Arguments to pass to the CLI, from `login_args` plus the flag shorthands.
     pub extra_args: Vec<String>,
+    /// Host override from the `host` option, if given.
     pub host: Option<String>,
+    /// How long to wait for login before giving up.
     pub login_timeout: Duration,
+    /// Delay between polls while waiting for the CLI to finish.
     pub poll_interval: Duration,
 }
 
+/// Boolean `extra` options that map straight onto a CLI flag when set.
+const FLAG_OPTIONS: &[(&str, &str)] = &[
+    ("sso", "--sso"),
+    ("device_code", "--device-code"),
+    ("web_flow", "--web-flow"),
+    ("console", "--console"),
+];
+
+fn extra_bool(extra: &BTreeMap<String, serde_json::Value>, key: &str) -> Option<bool> {
+    extra.get(key).and_then(|v| v.as_bool())
+}
+
+fn extra_str<'a>(extra: &'a BTreeMap<String, serde_json::Value>, key: &str) -> Option<&'a str> {
+    extra.get(key).and_then(|v| v.as_str())
+}
+
+fn extra_millis(extra: &BTreeMap<String, serde_json::Value>, key: &str) -> Option<Duration> {
+    extra
+        .get(key)
+        .and_then(|v| v.as_u64())
+        .map(Duration::from_millis)
+}
+
 impl CliLoginSettings {
+    /// Build the settings from [`LoginOptions`], filling gaps with `default_timeout`.
+    ///
+    /// Unknown keys in `extra` are ignored, so a harness can send options a
+    /// particular provider does not use.
     pub fn from_options(options: &LoginOptions, default_timeout: Duration) -> Self {
-        let spawn = options
-            .extra
-            .get("spawn")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        let spawn = extra_bool(&options.extra, "spawn").unwrap_or(true);
         let mut extra_args: Vec<String> = options
             .extra
             .get("login_args")
@@ -519,58 +568,18 @@ impl CliLoginSettings {
                     .collect()
             })
             .unwrap_or_default();
-        if let Some(email) = options.extra.get("email").and_then(|v| v.as_str()) {
+        if let Some(email) = extra_str(&options.extra, "email") {
             extra_args.push("--email".to_owned());
             extra_args.push(email.to_owned());
         }
-        if options
-            .extra
-            .get("sso")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            extra_args.push("--sso".to_owned());
+        for (key, flag) in FLAG_OPTIONS {
+            if extra_bool(&options.extra, key).unwrap_or(false) {
+                extra_args.push((*flag).to_owned());
+            }
         }
-        if options
-            .extra
-            .get("device_code")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            extra_args.push("--device-code".to_owned());
-        }
-        if options
-            .extra
-            .get("web_flow")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            extra_args.push("--web-flow".to_owned());
-        }
-        if options
-            .extra
-            .get("console")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            extra_args.push("--console".to_owned());
-        }
-        let host = options
-            .extra
-            .get("host")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned);
-        let login_timeout = options
-            .extra
-            .get("timeout_ms")
-            .and_then(|v| v.as_u64())
-            .map(Duration::from_millis)
-            .unwrap_or(default_timeout);
-        let poll_interval = options
-            .extra
-            .get("poll_interval_ms")
-            .and_then(|v| v.as_u64())
-            .map(Duration::from_millis)
+        let host = extra_str(&options.extra, "host").map(str::to_owned);
+        let login_timeout = extra_millis(&options.extra, "timeout_ms").unwrap_or(default_timeout);
+        let poll_interval = extra_millis(&options.extra, "poll_interval_ms")
             .unwrap_or(Duration::from_millis(500));
 
         Self {
@@ -588,6 +597,57 @@ impl CliLoginSettings {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn settings(extra: serde_json::Value) -> CliLoginSettings {
+        let options: LoginOptions =
+            serde_json::from_value(json!({ "interactive": true, "extra": extra }))
+                .expect("login options");
+        CliLoginSettings::from_options(&options, Duration::from_secs(180))
+    }
+
+    #[test]
+    fn login_settings_falls_back_to_defaults() {
+        let s = settings(json!({}));
+        assert!(s.spawn);
+        assert!(s.extra_args.is_empty());
+        assert_eq!(s.host, None);
+        assert_eq!(s.login_timeout, Duration::from_secs(180));
+        assert_eq!(s.poll_interval, Duration::from_millis(500));
+    }
+
+    #[test]
+    fn login_settings_maps_flag_options_to_cli_args() {
+        let s = settings(json!({
+            "sso": true, "device_code": true, "web_flow": true, "console": true
+        }));
+        assert_eq!(
+            s.extra_args,
+            vec!["--sso", "--device-code", "--web-flow", "--console"]
+        );
+    }
+
+    #[test]
+    fn login_settings_ignores_false_and_non_boolean_flags() {
+        let s = settings(json!({ "sso": false, "device_code": "yes" }));
+        assert!(s.extra_args.is_empty());
+    }
+
+    #[test]
+    fn login_settings_reads_email_host_and_timeouts() {
+        let s = settings(json!({
+            "email": "mike@example.com",
+            "host": "proxy.internal",
+            "timeout_ms": 30_000,
+            "poll_interval_ms": 50,
+            "spawn": false,
+            "unrecognized": { "nested": true }
+        }));
+        assert_eq!(s.extra_args, vec!["--email", "mike@example.com"]);
+        assert_eq!(s.host.as_deref(), Some("proxy.internal"));
+        assert_eq!(s.login_timeout, Duration::from_secs(30));
+        assert_eq!(s.poll_interval, Duration::from_millis(50));
+        assert!(!s.spawn);
+    }
 
     #[tokio::test]
     async fn run_cli_command_captures_output() {

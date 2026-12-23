@@ -107,15 +107,19 @@ pub struct Message {
     pub thinking_blocks: Vec<ThinkingBlock>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// For [`Role::Tool`] messages: the call this result answers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Tool calls the model requested in this turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
+    /// Pass-through fields a provider may echo back on a later turn.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
 
 impl Message {
+    /// A message with an explicit role; everything else starts unset.
     pub fn new(role: Role, content: impl Into<Content>) -> Self {
         Self {
             role,
@@ -135,15 +139,19 @@ impl Message {
         self.thinking_blocks = blocks;
         self
     }
+    /// A system instruction.
     pub fn system(content: impl Into<Content>) -> Self {
         Self::new(Role::System, content)
     }
+    /// A message from the user.
     pub fn user(content: impl Into<Content>) -> Self {
         Self::new(Role::User, content)
     }
+    /// A message from the model.
     pub fn assistant(content: impl Into<Content>) -> Self {
         Self::new(Role::Assistant, content)
     }
+    /// A tool result, tagged with the [`ToolCall::id`] it answers.
     pub fn tool(tool_call_id: impl Into<String>, content: impl Into<Content>) -> Self {
         let mut msg = Self::new(Role::Tool, content);
         msg.tool_call_id = Some(tool_call_id.into());
@@ -154,6 +162,7 @@ impl Message {
 /// Tool definition exposed to the model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolDefinition {
+    /// Name the model uses when calling this tool.
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -175,7 +184,9 @@ pub fn join_thinking_text(blocks: &[ThinkingBlock]) -> Option<String> {
 /// A tool call requested by the model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
+    /// Server-assigned id, echoed back as `tool_call_id` on the result.
     pub id: String,
+    /// Tool to invoke.
     pub name: String,
     /// JSON-encoded arguments (string for OpenAI-style compatibility).
     pub arguments: String,
@@ -199,8 +210,11 @@ pub enum ToolChoice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
+    /// Minimal deliberation; cheapest and fastest.
     Low,
+    /// Balanced deliberation.
     Medium,
+    /// Maximum deliberation; slowest and most expensive.
     High,
 }
 
@@ -255,12 +269,15 @@ impl Reasoning {
     pub fn low() -> Self {
         Self::with_effort(ReasoningEffort::Low)
     }
+    /// Reasoning at medium effort, leaving the budget to the provider.
     pub fn medium() -> Self {
         Self::with_effort(ReasoningEffort::Medium)
     }
+    /// Reasoning at high effort, leaving the budget to the provider.
     pub fn high() -> Self {
         Self::with_effort(ReasoningEffort::High)
     }
+    /// Reasoning at an explicit effort, leaving the budget to the provider.
     pub fn with_effort(effort: ReasoningEffort) -> Self {
         Self {
             effort: Some(effort),
@@ -295,19 +312,27 @@ pub struct ChatRequest {
     /// Provider-specific model id/name. Providers may also have a default model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Conversation so far, oldest first.
     pub messages: Vec<Message>,
+    /// Sampling temperature; unset means the provider default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+    /// Nucleus sampling; unset means the provider default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f32>,
+    /// Cap on generated tokens, thinking tokens included where the provider counts them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    /// Sequences that stop generation before the model finishes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stop: Vec<String>,
+    /// Tools the model may call on this turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolDefinition>,
+    /// How the model should choose among [`Self::tools`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
+    /// Constraint on the output shape (e.g. JSON object).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_format: Option<ResponseFormat>,
     /// Requested chain-of-thought behavior. `None` leaves it to the provider's
@@ -320,6 +345,7 @@ pub struct ChatRequest {
 }
 
 impl ChatRequest {
+    /// A request with only messages set; every knob falls back to the provider default.
     pub fn new(messages: Vec<Message>) -> Self {
         Self {
             model: None,
@@ -336,22 +362,27 @@ impl ChatRequest {
         }
     }
 
+    /// Select a model by provider-specific id.
     pub fn model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
         self
     }
+    /// Set the sampling temperature.
     pub fn temperature(mut self, value: f32) -> Self {
         self.temperature = Some(value);
         self
     }
+    /// Cap generated tokens.
     pub fn max_tokens(mut self, value: u32) -> Self {
         self.max_tokens = Some(value);
         self
     }
+    /// Offer one more tool to the model.
     pub fn tool(mut self, tool: ToolDefinition) -> Self {
         self.tools.push(tool);
         self
     }
+    /// Set a provider-specific passthrough option, replacing any previous value.
     pub fn extra(mut self, key: impl Into<String>, value: serde_json::Value) -> Self {
         self.extra.insert(key.into(), value);
         self
@@ -537,6 +568,10 @@ pub struct ChatResponse {
 pub const RESPONSE_WARNINGS_KEY: &str = "_scoville_warnings";
 
 impl ChatResponse {
+    /// The reply's prose.
+    ///
+    /// Lossy, following [`Content::text`]: a reply that carried images yields
+    /// the text around them and nothing of the pictures.
     pub fn text(&self) -> String {
         self.message.content.text()
     }
