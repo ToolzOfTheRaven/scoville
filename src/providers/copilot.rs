@@ -1,4 +1,6 @@
 use super::http;
+#[cfg(feature = "streaming")]
+use crate::types::rebrand_event;
 use crate::{
     cli_auth::{
         CliCredential, CliLoginOutcome, CliLoginSettings, CliSpawn, env_var, find_executable,
@@ -11,7 +13,7 @@ use crate::{
         ProviderInfo,
     },
     providers::openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider},
-    types::{ChatRequest, ChatResponse, ModelInfo, rebrand_event, rebrand_response},
+    types::{ChatRequest, ChatResponse, ModelInfo, rebrand_response},
 };
 use async_trait::async_trait;
 #[cfg(feature = "streaming")]

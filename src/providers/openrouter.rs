@@ -1,4 +1,6 @@
 use crate::redact::redacted_debug;
+#[cfg(feature = "streaming")]
+use crate::types::rebrand_event;
 use crate::{
     error::{Error, Result},
     provider::{
@@ -6,7 +8,7 @@ use crate::{
         ProviderInfo,
     },
     providers::openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider},
-    types::{ChatRequest, ChatResponse, ModelInfo, rebrand_event, rebrand_response},
+    types::{ChatRequest, ChatResponse, ModelInfo, rebrand_response},
 };
 use async_trait::async_trait;
 #[cfg(feature = "streaming")]

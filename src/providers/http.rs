@@ -7,8 +7,12 @@
 //! here means a transport fix lands everywhere at once, instead of only
 //! wherever someone remembered to copy it.
 
-use crate::error::{Error, Result, error_from_response};
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+#[cfg(feature = "streaming")]
+use crate::error::error_from_response;
+use crate::error::{Error, Result};
+#[cfg(feature = "streaming")]
+use reqwest::header::ACCEPT;
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use std::collections::BTreeMap;
 use std::time::Duration;
 use url::Url;

@@ -532,12 +532,14 @@ impl ChatResponse {
 
 /// Reattribute a response from a delegating provider so the harness sees the
 /// wrapper's id rather than the inner provider's.
+#[cfg(feature = "native-providers")]
 pub(crate) fn rebrand_response(response: &mut ChatResponse, id: &str) {
     response.provider = id.to_owned();
 }
 
 /// Reattribute a delegated stream event in place; only the terminal `Done`
 /// event carries a response to rebrand.
+#[cfg(feature = "streaming")]
 pub(crate) fn rebrand_event(event: &mut StreamEvent, id: &str) {
     if let StreamEvent::Done { response } = event {
         response.provider = id.to_owned();
@@ -601,6 +603,7 @@ impl ModelInfo {
     /// entry's own field and falls back to the id, matching what every list
     /// path shows; the original object is preserved in `raw` so
     /// provider-specific metadata is never silently dropped.
+    #[cfg(feature = "native-providers")]
     pub(crate) fn from_list_entry(entry: serde_json::Value) -> Option<Self> {
         let id = entry.get("id").and_then(|v| v.as_str())?.to_owned();
         let display_name = entry
@@ -625,6 +628,7 @@ impl ModelInfo {
     /// Listing for a configured default when no model list is available.
     /// `owned_by` names the provider when known; `display_name` mirrors the
     /// id, the convention every list path uses.
+    #[cfg(feature = "native-providers")]
     pub(crate) fn fallback(id: &str, owned_by: Option<&str>) -> Self {
         Self {
             id: id.to_owned(),
