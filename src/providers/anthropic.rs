@@ -814,6 +814,8 @@ impl AnthropicProvider {
                     (Some(a), Some(b)) => Some(a + b),
                     _ => None,
                 },
+                cache_read_tokens: None,
+                cache_write_tokens: None,
             };
             let mut response = acc.finish("anthropic", usage);
             if !thinking_blocks.is_empty() {
@@ -1442,6 +1444,16 @@ fn parse_anthropic_response(raw: serde_json::Value) -> Result<ChatResponse> {
                 .and_then(|v| v.as_u64())
                 .map(|v| v as u32),
             total_tokens: None,
+            // Anthropic bills cache reads/writes separately from `input_tokens`,
+            // which already excludes them — the buckets map straight through.
+            cache_read_tokens: u
+                .get("cache_read_input_tokens")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32),
+            cache_write_tokens: u
+                .get("cache_creation_input_tokens")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32),
         })
         .unwrap_or_default();
     let total = match (usage.prompt_tokens, usage.completion_tokens) {
@@ -1710,6 +1722,29 @@ mod tests {
         let response = parse_anthropic_response(raw).expect("response");
         assert_eq!(response.text(), "answer");
         assert_eq!(response.message.reasoning.as_deref(), Some("ponder"));
+    }
+
+    /// Anthropic reports cache reads/writes separately from `input_tokens`,
+    /// which already excludes them — the buckets map straight through, and
+    /// total_tokens stays prompt+completion, not cache-inflated.
+    #[test]
+    fn anthropic_response_maps_cache_buckets_through() {
+        let raw = json!({
+            "model": "claude-cache",
+            "content": [{"type": "text", "text": "hi"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "cache_read_input_tokens": 800,
+                "cache_creation_input_tokens": 200,
+            },
+        });
+        let response = parse_anthropic_response(raw).expect("response");
+        assert_eq!(response.usage.prompt_tokens, Some(100));
+        assert_eq!(response.usage.cache_read_tokens, Some(800));
+        assert_eq!(response.usage.cache_write_tokens, Some(200));
+        assert_eq!(response.usage.total_tokens, Some(150));
     }
 
     /// No thinking block means `None`, never an empty string.

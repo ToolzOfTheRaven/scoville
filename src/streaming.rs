@@ -378,6 +378,8 @@ mod tests {
                 prompt_tokens: Some(2),
                 completion_tokens: Some(3),
                 total_tokens: Some(5),
+                cache_read_tokens: None,
+                cache_write_tokens: None,
             },
         );
         assert_eq!(resp.message.reasoning, None);

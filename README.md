@@ -42,6 +42,7 @@ Scoville provides a stable, harness-friendly abstraction:
 - **Browser OAuth (PKCE)** — sign in to Anthropic without the `claude` CLI, or use Copilot's GitHub device flow: Scoville hands you the verification URL to display and completes the token exchange in the background
 - **Honest degradation** — when a provider has to adapt a request (drop `temperature` under extended thinking, clamp a thinking budget, truncate stop sequences), it says so through `ChatResponse::warnings()` instead of quietly doing something different from what was asked
 - **Harness snapshot** — one serializable snapshot containing providers, models, and auth states
+- **Cost estimation** — register per-model price lists (`ModelPricing`, USD per million tokens, optional cache rates) and ask `Client::estimate_cost` what a call cost; cache buckets priced at their real rate, `None` when unpriced
 - **Auth primitives** — `auth_status`, `login`, `logout` where supported
 - **Provider metadata** — capabilities, auth hints, base URL, display name
 - **Typed errors** — configuration, auth, provider, HTTP, and unsupported-capability errors
@@ -441,6 +442,48 @@ The snapshot includes:
 - registered provider metadata
 - model lists per provider (or per-provider error)
 - auth status per auth-capable provider (or per-provider error)
+
+## Cost estimation
+
+Scoville ships no price catalog — prices move faster than releases. Register a
+price list per (provider, model) pair and Scoville prices every response from
+it. Rates are USD per million tokens; cache rates are optional and fall back
+to the plain input rate.
+
+```rust,no_run
+# async fn example(client: &mut scoville::Client) -> scoville::Result<()> {
+use scoville::{ModelPricing, types::{ChatRequest, Message}};
+
+client.register_pricing(
+    "anthropic",
+    "claude-sonnet-4-5",
+    ModelPricing::new(3.0, 15.0).with_cache(0.30, 3.75),
+);
+
+let resp = client
+    .chat(
+        Some("anthropic"),
+        ChatRequest::new(vec![Message::user("Hello")]).model("claude-sonnet-4-5"),
+    )
+    .await?;
+
+if let Some(cost) = client.estimate_cost(&resp) {
+    println!(
+        "input ${:.4}  output ${:.4}  cache read ${:.4}  total {cost}",
+        cost.input,
+        cost.output,
+        cost.cache_read,
+    );
+}
+# Ok(()) }
+```
+
+Responses carry cache buckets when the provider reports them (Anthropic
+`cache_read_input_tokens` / `cache_creation_input_tokens`, OpenAI-compatible
+`prompt_tokens_details.cached_tokens` — split out of `prompt_tokens` so the
+buckets never double-count). Unpriced models or tokenless responses yield
+`None`, never a guessed number. For offline math, `scoville::calculate_cost`
+works on any `ModelPricing` + `Usage` pair.
 
 ## Custom Provider / SDK Adapter
 

@@ -45,6 +45,36 @@
 //! # Ok(()) }
 //! ```
 //!
+//! ## Cost estimation
+//!
+//! Scoville ships no price catalog — prices move faster than releases — so
+//! the harness registers a [`ModelPricing`] per (provider, model) pair and
+//! asks [`Client::estimate_cost`] what a response cost. Responses carry cache
+//! buckets when the provider reports them (Anthropic's
+//! `cache_read_input_tokens`, OpenAI's `prompt_tokens_details.cached_tokens`),
+//! so cached tokens are priced at their real rate, not the full input rate.
+//! Unpriced models or tokenless responses honestly yield `None`.
+//!
+//! ```no_run
+//! # async fn demo(client: &mut scoville::Client) -> scoville::Result<()> {
+//! use scoville::{ModelPricing, types::{ChatRequest, Message}};
+//! client.register_pricing(
+//!     "anthropic",
+//!     "claude-sonnet-4-5",
+//!     ModelPricing::new(3.0, 15.0).with_cache(0.30, 3.75),
+//! );
+//! let resp = client
+//!     .chat(
+//!         Some("anthropic"),
+//!         ChatRequest::new(vec![Message::user("Hello")]).model("claude-sonnet-4-5"),
+//!     )
+//!     .await?;
+//! if let Some(cost) = client.estimate_cost(&resp) {
+//!     println!("this call cost {cost}");
+//! }
+//! # Ok(()) }
+//! ```
+//!
 //! ## Quick start
 //!
 //! ```no_run
@@ -92,6 +122,7 @@
 
 pub mod cli_auth;
 pub mod client;
+pub mod cost;
 pub mod error;
 /// Browser OAuth (PKCE) for subscription providers. It needs the HTTP client
 /// and the PKCE primitives, so it rides behind `native-providers` like the
@@ -107,6 +138,7 @@ pub mod streaming;
 pub mod types;
 
 pub use client::{Client, HarnessSnapshot};
+pub use cost::{ModelPricing, UsageCost, calculate_cost};
 pub use error::{Error, Result};
 pub use provider::{
     AuthProvider, AuthState, AuthStatus, InferenceProvider, LoginAction, LoginOptions, ProviderInfo,

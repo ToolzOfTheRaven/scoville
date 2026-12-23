@@ -575,19 +575,36 @@ fn parse_finish_reason(s: &str) -> FinishReason {
 }
 
 fn parse_usage(u: Option<&serde_json::Value>) -> Usage {
-    u.map(|u| Usage {
-        prompt_tokens: u
+    u.map(|u| {
+        // OpenAI bundles cached prompt tokens into `prompt_tokens`; Scoville's
+        // Usage keeps buckets separate (non-cached input convention), so split
+        // them here instead of double-counting the cached portion.
+        let prompt = u
             .get("prompt_tokens")
             .and_then(|v| v.as_u64())
-            .map(|v| v as u32),
-        completion_tokens: u
-            .get("completion_tokens")
+            .map(|v| v as u32);
+        let cached = u
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
             .and_then(|v| v.as_u64())
-            .map(|v| v as u32),
-        total_tokens: u
-            .get("total_tokens")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32),
+            .map(|v| v as u32)
+            .filter(|c| *c > 0);
+        Usage {
+            prompt_tokens: match (prompt, cached) {
+                (Some(p), Some(c)) => Some(p.saturating_sub(c)),
+                _ => prompt,
+            },
+            completion_tokens: u
+                .get("completion_tokens")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32),
+            total_tokens: u
+                .get("total_tokens")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32),
+            cache_read_tokens: cached,
+            cache_write_tokens: None,
+        }
     })
     .unwrap_or_default()
 }
@@ -683,6 +700,41 @@ mod tests {
     #[test]
     fn text_content_stays_a_plain_string() {
         assert_eq!(content_to_openai(&Content::Text("hi".into())), json!("hi"));
+    }
+
+    /// OpenAI bundles cached prompt tokens into `prompt_tokens`; Scoville
+    /// keeps the buckets separate so cost math never double-bills the cached
+    /// portion.
+    #[test]
+    fn parse_usage_splits_cached_tokens_out_of_prompt() {
+        let usage = parse_usage(Some(&json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 200,
+            "total_tokens": 1200,
+            "prompt_tokens_details": { "cached_tokens": 800 },
+        })));
+        assert_eq!(usage.prompt_tokens, Some(200));
+        assert_eq!(usage.cache_read_tokens, Some(800));
+        assert_eq!(usage.completion_tokens, Some(200));
+    }
+
+    /// No cache details (or zero cached) leaves the prompt untouched and the
+    /// cache bucket None — never Some(0), which would imply a cache report.
+    #[test]
+    fn parse_usage_without_cache_details_leaves_prompt_untouched() {
+        let plain = parse_usage(Some(&json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 200,
+            "total_tokens": 1200,
+        })));
+        assert_eq!(plain.prompt_tokens, Some(1000));
+        assert_eq!(plain.cache_read_tokens, None);
+        let zero = parse_usage(Some(&json!({
+            "prompt_tokens": 10,
+            "prompt_tokens_details": { "cached_tokens": 0 },
+        })));
+        assert_eq!(zero.prompt_tokens, Some(10));
+        assert_eq!(zero.cache_read_tokens, None);
     }
 
     /// The regression this fixes: `Content::Parts` used to be flattened with

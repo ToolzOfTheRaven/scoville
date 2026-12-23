@@ -354,6 +354,30 @@ mod tests {
     }
 
     #[test]
+    fn usage_serde_is_backward_compatible() {
+        // Old wire shape without cache buckets still deserializes.
+        let old = r#"{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}"#;
+        let usage: Usage = serde_json::from_str(old).expect("parse old");
+        assert_eq!(usage.cache_read_tokens, None);
+        assert_eq!(usage.cache_write_tokens, None);
+        // New buckets round-trip; unset ones stay off the wire.
+        let full = Usage {
+            prompt_tokens: Some(10),
+            completion_tokens: Some(5),
+            total_tokens: Some(15),
+            cache_read_tokens: Some(8),
+            cache_write_tokens: None,
+        };
+        let json = serde_json::to_string(&full).expect("json");
+        assert!(json.contains("cache_read_tokens"));
+        assert!(!json.contains("cache_write"));
+        assert_eq!(
+            serde_json::from_str::<Usage>(&json).expect("round trip"),
+            full
+        );
+    }
+
+    #[test]
     fn reasoning_builder_sets_the_field() {
         let req = ChatRequest::new(vec![Message::user("hi")]).reasoning(Reasoning::high());
         assert_eq!(req.reasoning, Some(Reasoning::high()));
@@ -450,6 +474,13 @@ pub enum FinishReason {
 }
 
 /// Token usage.
+///
+/// Bucket semantics follow the "non-cached input" convention: `prompt_tokens`
+/// counts fresh input tokens, and cache hits/writes are reported separately in
+/// [`Self::cache_read_tokens`] / [`Self::cache_write_tokens`]. Providers whose
+/// wire format bundles cached tokens into `prompt_tokens` (OpenAI-compatible
+/// `prompt_tokens_details.cached_tokens`) split them at parse time, so the
+/// buckets never double-count.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -458,6 +489,12 @@ pub struct Usage {
     pub completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_tokens: Option<u32>,
+    /// Input tokens served from the provider's prompt cache (cheaper rate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u32>,
+    /// Input tokens written into the provider's prompt cache (usually dearer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u32>,
 }
 
 /// Unified non-streaming response.

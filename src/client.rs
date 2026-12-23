@@ -1,4 +1,5 @@
 use crate::{
+    cost::{ModelPricing, UsageCost, calculate_cost},
     error::{Error, Result},
     provider::{
         AuthProvider, AuthStatus, InferenceProvider, LoginAction, LoginOptions, ProviderInfo,
@@ -15,6 +16,8 @@ use std::sync::Arc;
 pub struct Client {
     providers: BTreeMap<String, Arc<dyn InferenceProvider>>,
     auth: BTreeMap<String, Arc<dyn AuthProvider>>,
+    /// provider id -> model id -> price list, for [`Client::estimate_cost`].
+    pricing: BTreeMap<String, BTreeMap<String, ModelPricing>>,
     default_provider: Option<String>,
 }
 
@@ -73,6 +76,24 @@ impl Client {
         self.providers
             .insert(id.clone(), arc.clone() as Arc<dyn InferenceProvider>);
         self.auth.insert(id, arc as Arc<dyn AuthProvider>);
+        self
+    }
+
+    /// Register a price list for one (provider, model) pair.
+    ///
+    /// Scoville ships no price catalog — prices move faster than releases —
+    /// so the harness supplies them. Registered pairs become priceable via
+    /// [`Self::estimate_cost`]; unregistered pairs honestly yield `None`.
+    pub fn register_pricing(
+        &mut self,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        pricing: ModelPricing,
+    ) -> &mut Self {
+        self.pricing
+            .entry(provider.into())
+            .or_default()
+            .insert(model.into(), pricing);
         self
     }
 
@@ -154,6 +175,14 @@ impl Client {
         self.provider_or_default(provider)?
             .chat_stream(request)
             .await
+    }
+
+    /// Estimated cost of a chat response in USD, if pricing is registered
+    /// for its (provider, model) pair and the response reports tokens.
+    /// `None` otherwise — never a guessed number.
+    pub fn estimate_cost(&self, response: &ChatResponse) -> Option<UsageCost> {
+        let pricing = self.pricing.get(&response.provider)?.get(&response.model)?;
+        calculate_cost(pricing, &response.usage)
     }
 
     /// Query auth status for a provider that supports it.
@@ -256,6 +285,35 @@ mod tests {
         assert_eq!(resp.text(), "echo: hi");
         assert_eq!(client.default_provider(), Some("dummy"));
     }
+
+    #[test]
+    fn estimate_cost_needs_pricing_and_tokens() {
+        let mut client = Client::new();
+        client.register_provider(Dummy);
+        client.register_pricing("dummy", "dummy-model", ModelPricing::new(3.0, 15.0));
+        let priced = ChatResponse {
+            provider: "dummy".into(),
+            model: "dummy-model".into(),
+            message: Message::assistant("ok"),
+            finish_reason: Some(FinishReason::Stop),
+            usage: Usage {
+                prompt_tokens: Some(1_000_000),
+                completion_tokens: Some(0),
+                total_tokens: Some(1_000_000),
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+            },
+            raw: None,
+        };
+        let cost = client.estimate_cost(&priced).expect("cost");
+        assert!((cost.total - 3.0).abs() < 1e-12);
+        // Unregistered model: honest None, not an error.
+        let unpriced = ChatResponse {
+            model: "some-other-model".into(),
+            ..priced
+        };
+        assert_eq!(client.estimate_cost(&unpriced), None);
+    }
 }
 
 impl std::fmt::Debug for Client {
@@ -263,6 +321,10 @@ impl std::fmt::Debug for Client {
         f.debug_struct("Client")
             .field("providers", &self.provider_ids())
             .field("default_provider", &self.default_provider)
+            .field(
+                "priced_models",
+                &self.pricing.values().map(|m| m.len()).sum::<usize>(),
+            )
             .finish()
     }
 }
