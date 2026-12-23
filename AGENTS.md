@@ -71,9 +71,17 @@ cargo fmt                      # MUST pass; CI-clean today
 cargo fmt --check
 cargo clippy --all-features --all-targets   # 0 warnings today — keep it that way
 cargo test                     # default features
-cargo test --all-features      # everything
+cargo test --all-features      # everything, including the README doctests
 cargo run --example basic
 ```
+
+The README's `rust` blocks are compiled as doctests: `src/lib.rs` pulls it in with
+`#[cfg(doctest)] #[doc = include_str!("../README.md")] pub struct ReadmeExamples;`,
+gated on the features the examples reach for (`native-providers`, `streaming`,
+`local`, `copilot`), so only `--all-features` checks them. Editing a README
+example is therefore an API change — a snippet that stops compiling fails
+`cargo test --all-features`. The item is `cfg(doctest)`, so it never reaches the
+published docs.
 
 ### The feature matrix (do this before you claim something builds)
 
@@ -355,7 +363,7 @@ it does not build examples or tests.
 | Streaming behaviour | `src/streaming.rs`, then `anthropic.rs::stream_response` |
 | Auth / login flow | `src/provider.rs`, `src/cli_auth.rs`, `src/oauth.rs`, `anthropic.rs::auth_status` |
 | Local server discovery | `src/providers/local.rs` |
-| Public API change | `src/lib.rs` re-exports + README + doctest |
+| Public API change | `src/lib.rs` re-exports + README + doctest (README blocks are compiled — see §3) |
 | Prices / cost estimation | `src/cost.rs` (math), `src/catalog.rs` (lookup), `src/prices.json` (data) |
 | Context limits / window gauge | `src/types.rs` (`ModelLimits`, `ContextGauge`), `src/catalog.rs::limits`, `src/client.rs::context_gauge` |
 | Refreshing catalog data | `scripts/gen_price_catalog.py` — regenerate, never hand-edit `prices.json` |

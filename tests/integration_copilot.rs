@@ -69,6 +69,7 @@ async fn native_copilot_adapter_drives_client() {
                 id: "copilot-native-model".to_owned(),
                 display_name: None,
                 context_window: None,
+                max_output_tokens: None,
                 capabilities: vec![ModelCapability::Chat],
                 owned_by: None,
                 raw: None,

@@ -295,10 +295,8 @@ impl Client {
         models
             .into_iter()
             .map(|mut info| {
-                if info.context_window.is_none() {
-                    info.context_window = self
-                        .model_limits(provider, &info.id)
-                        .and_then(|limits| limits.context_window);
+                if let Some(limits) = self.model_limits(provider, &info.id) {
+                    info.fill_limits_from(&limits);
                 }
                 info
             })
@@ -376,6 +374,7 @@ mod tests {
                 id: "dummy-model".into(),
                 display_name: None,
                 context_window: None,
+                max_output_tokens: None,
                 capabilities: vec![],
                 owned_by: None,
                 raw: None,
@@ -568,6 +567,7 @@ mod tests {
                         id: "claude-fable-5".into(),
                         display_name: None,
                         context_window: None,
+                        max_output_tokens: None,
                         capabilities: vec![],
                         owned_by: None,
                         raw: None,
@@ -576,6 +576,7 @@ mod tests {
                         id: "claude-haiku-4-5".into(),
                         display_name: None,
                         context_window: Some(123_456),
+                        max_output_tokens: None,
                         capabilities: vec![],
                         owned_by: None,
                         raw: None,
@@ -591,8 +592,13 @@ mod tests {
         client.register_provider(Listing);
         let models = client.list_models(None).await.expect("models");
 
+        // A blank window comes from the catalog, and so does the output ceiling.
         assert_eq!(models[0].context_window, Some(1_000_000));
+        assert_eq!(models[0].max_output_tokens, Some(128_000));
+        // The provider's own window wins over the catalog's 200_000, while its
+        // blank ceiling is still filled — the rule is per field, not per model.
         assert_eq!(models[1].context_window, Some(123_456));
+        assert_eq!(models[1].max_output_tokens, Some(64_000));
     }
 }
 

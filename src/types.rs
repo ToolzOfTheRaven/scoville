@@ -566,6 +566,68 @@ mod tests {
         assert!((over.fraction() - 1.0).abs() < 1e-12);
         assert_eq!(over.room_for(50), 0);
     }
+
+    /// A listing keeps what the provider said and takes the catalog only where
+    /// it was blank — the rule is per field, not per model.
+    #[test]
+    fn filling_limits_never_overrides_what_the_provider_reported() {
+        let limits = ModelLimits {
+            context_window: Some(200_000),
+            max_output_tokens: Some(64_000),
+        };
+
+        let mut blank = ModelInfo {
+            id: "m".into(),
+            ..model_info_defaults()
+        };
+        blank.fill_limits_from(&limits);
+        assert_eq!(blank.context_window, Some(200_000));
+        assert_eq!(blank.max_output_tokens, Some(64_000));
+
+        // A window the backend published survives a catalog that disagrees.
+        let mut reported = ModelInfo {
+            context_window: Some(123_456),
+            ..model_info_defaults()
+        };
+        reported.fill_limits_from(&limits);
+        assert_eq!(reported.context_window, Some(123_456));
+        // The ceiling was still blank, so it is still filled.
+        assert_eq!(reported.max_output_tokens, Some(64_000));
+
+        // An empty catalog entry changes nothing at all.
+        let mut untouched = ModelInfo {
+            id: "m".into(),
+            ..model_info_defaults()
+        };
+        let before = untouched.clone();
+        untouched.fill_limits_from(&ModelLimits::default());
+        assert_eq!(untouched, before);
+    }
+
+    /// A snapshot written before `max_output_tokens` existed still loads.
+    #[test]
+    fn an_older_model_info_without_the_ceiling_still_deserializes() {
+        let legacy = r#"{"id":"claude-fable-5","context_window":1000000}"#;
+        let info: ModelInfo = serde_json::from_str(legacy).expect("legacy snapshot");
+        assert_eq!(info.context_window, Some(1_000_000));
+        assert_eq!(info.max_output_tokens, None);
+
+        // And the absent ceiling is not written back out as `null`.
+        let json = serde_json::to_string(&info).expect("serialize");
+        assert!(!json.contains("max_output_tokens"), "{json}");
+    }
+
+    fn model_info_defaults() -> ModelInfo {
+        ModelInfo {
+            id: String::new(),
+            display_name: None,
+            context_window: None,
+            max_output_tokens: None,
+            capabilities: Vec::new(),
+            owned_by: None,
+            raw: None,
+        }
+    }
 }
 
 /// Requested response format.
@@ -852,6 +914,12 @@ pub struct ModelInfo {
     pub display_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
+    /// Tokens the model may generate in one response, when the source publishes one.
+    ///
+    /// `default` matters here as much as on the other optional fields: a snapshot
+    /// written before this field existed still has to deserialize.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<ModelCapability>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -884,6 +952,7 @@ impl ModelInfo {
             id,
             display_name,
             context_window: None,
+            max_output_tokens: None,
             capabilities: Vec::new(),
             owned_by,
             raw: Some(entry),
@@ -899,10 +968,29 @@ impl ModelInfo {
             id: id.to_owned(),
             display_name: Some(id.to_owned()),
             context_window: None,
+            max_output_tokens: None,
             capabilities: Vec::new(),
             owned_by: owned_by.map(str::to_owned),
             raw: None,
         }
+    }
+
+    /// Fill in limits the listing left blank from a catalog entry.
+    ///
+    /// The provider's own value always wins: this only fills gaps, so a backend
+    /// that reports a window is never overridden by a catalog that disagrees.
+    /// Both fields go through the same rule, which is the point of keeping it
+    /// here rather than in whichever caller happened to fill one of them.
+    pub(crate) fn fill_limits_from(&mut self, limits: &ModelLimits) {
+        fill_gap(&mut self.context_window, limits.context_window);
+        fill_gap(&mut self.max_output_tokens, limits.max_output_tokens);
+    }
+}
+
+/// Take `from` when `slot` is still empty, and leave `slot` alone otherwise.
+fn fill_gap(slot: &mut Option<u32>, from: Option<u32>) {
+    if slot.is_none() {
+        *slot = from;
     }
 }
 

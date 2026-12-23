@@ -572,9 +572,10 @@ and `None` for a response that reported no input tokens. A gauge reading 0% afte
 a silent report would be a number nobody measured. Overshooting the published
 window clamps to 100% rather than reading 140%.
 
-`list_models` fills in `context_window` for models a backend lists without one,
-so a picker has a number to show. The provider's own value always wins — the
-catalog only fills gaps, never overrides.
+`list_models` fills in `context_window` and `max_output_tokens` for models a
+backend lists without them, so a picker has numbers to show. The provider's own
+value always wins, and the rule is per field: a backend that publishes a window
+but not a ceiling keeps its window and gets the catalog's ceiling.
 
 ### Where the prices come from
 
@@ -622,6 +623,7 @@ impl InferenceProvider for MyProvider {
             id: "my-model".to_string(),
             display_name: Some("My Model".to_string()),
             context_window: None,
+            max_output_tokens: None,
             capabilities: vec![],
             owned_by: None,
             raw: None,

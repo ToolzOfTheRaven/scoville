@@ -210,3 +210,23 @@ pub use types::{
     ModelCapability, ModelInfo, ModelLimits, RESPONSE_WARNINGS_KEY, Reasoning, ReasoningEffort,
     ResponseFormat, Role, StreamEvent, ThinkingBlock, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
+
+/// The README's examples are compiled as doctests, so the user-facing docs cannot
+/// drift from the API they describe.
+///
+/// This item exists only while rustdoc runs doctests (`cfg(doctest)`), so it never
+/// appears in the published docs and costs nothing in a normal build. It is gated
+/// on the features the examples reach for — `chat_stream` needs `streaming`, the
+/// discovery example needs `local`, the adapter one needs `copilot`, and every
+/// `providers::` path needs `native-providers` — so `cargo test --all-features`
+/// checks the whole README while a narrower build does not fail on examples it
+/// cannot compile.
+#[cfg(all(
+    doctest,
+    feature = "native-providers",
+    feature = "streaming",
+    feature = "local",
+    feature = "copilot"
+))]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeExamples;
