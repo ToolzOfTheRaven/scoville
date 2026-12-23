@@ -19,7 +19,7 @@ use url::Url;
 ///
 /// This covers local servers like llama.cpp, Ollama (OpenAI mode), LM Studio,
 /// vLLM, and cloud endpoints that speak the OpenAI chat completions API.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OpenAiCompatibleConfig {
     /// Provider id used in the registry (e.g. "llamacpp", "strata").
     pub id: String,
@@ -28,11 +28,12 @@ pub struct OpenAiCompatibleConfig {
     /// Base URL including `/v1` or the server root; `/chat/completions` is appended.
     pub base_url: String,
     /// Optional API key / bearer token.
+    #[serde(skip_serializing)]
     pub api_key: Option<String>,
     /// Optional default model.
     pub default_model: Option<String>,
     /// Extra headers to send (e.g. OpenRouter referer headers).
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub extra_headers: BTreeMap<String, String>,
     /// Optional auth hint shown to harness UIs.
     pub auth_hint: Option<String>,
@@ -47,6 +48,22 @@ pub struct OpenAiCompatibleConfig {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_redirects: Option<usize>,
+}
+
+impl std::fmt::Debug for OpenAiCompatibleConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiCompatibleConfig")
+            .field("id", &self.id)
+            .field("display_name", &self.display_name)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("default_model", &self.default_model)
+            .field("extra_headers", &"<redacted>")
+            .field("auth_hint", &self.auth_hint)
+            .field("skip_model_listing", &self.skip_model_listing)
+            .field("max_redirects", &self.max_redirects)
+            .finish()
+    }
 }
 
 impl OpenAiCompatibleConfig {
@@ -470,7 +487,7 @@ impl InferenceProvider for OpenAiCompatibleProvider {
                 "tools".into(),
                 "openai_compatible".into(),
             ],
-            requires_auth: self.config.api_key.is_none() && self.config.auth_hint.is_some(),
+            requires_auth: self.config.auth_hint.is_some(),
             auth_hint: self.config.auth_hint.clone(),
             base_url: Some(self.config.base_url.clone()),
             metadata: BTreeMap::new(),
@@ -637,84 +654,22 @@ fn tool_choice_to_openai(tc: &crate::types::ToolChoice) -> serde_json::Value {
     }
 }
 
-/// Cap on an error body pulled into memory.
-///
-/// Some servers answer a 4xx/5xx with a multi-megabyte HTML page or a full
-/// stack trace. The message is for a human, so anything past this is truncated
-/// rather than pulled into the error.
-pub const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+pub use crate::error::MAX_ERROR_BODY_BYTES;
 
-/// Read a response body, stopping at [`MAX_ERROR_BODY_BYTES`].
-///
-/// Uses `Response::chunk`, which is available with or without reqwest's `stream`
-/// feature, so the cap holds in every feature combination rather than only the
-/// ones that happen to enable streaming.
-async fn read_body_capped(mut resp: reqwest::Response) -> Vec<u8> {
-    let mut out = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        out.extend_from_slice(&chunk);
-        if out.len() >= MAX_ERROR_BODY_BYTES {
-            out.truncate(MAX_ERROR_BODY_BYTES);
-            break;
-        }
-    }
-    out
-}
-
-/// Cut a string on a character boundary so truncation cannot panic.
-fn truncate_at_char_boundary(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_owned();
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{} \u{2026} [truncated]", &text[..end])
-}
-
-/// Turn a non-success response into an error, reading its body under a cap.
-///
-/// The status is always carried and the body is always readable: a proxy's HTML
-/// page, a plain-text llama.cpp error and an OpenAI-shaped JSON error all
-/// produce a message a human can act on. Checking the status *first* is the
-/// point — parsing the body before it turns a 502 into an opaque JSON error and
-/// throws the status away.
-async fn error_from_response(provider: &str, resp: reqwest::Response) -> Error {
-    let status = resp.status();
-    let bytes = read_body_capped(resp).await;
-    let capped = bytes.len() >= MAX_ERROR_BODY_BYTES;
-    let text = String::from_utf8_lossy(&bytes).trim().to_owned();
-
-    // A truncated body is no longer valid JSON, so it falls through to the raw
-    // text below, which is exactly what we want.
-    if !capped && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-        return openai_error(provider, status.as_u16(), &value);
-    }
-    let message = if text.is_empty() {
-        "empty error body".to_owned()
-    } else if capped {
-        // Leave room for the marker: the read stops exactly at the cap, so
-        // trimming "to the cap" would cut nothing and silently drop the marker
-        // that tells the reader the message is incomplete.
-        truncate_at_char_boundary(&text, MAX_ERROR_BODY_BYTES.saturating_sub(16))
-    } else {
-        text
-    };
-    Error::provider(provider, status.as_u16(), message)
-}
-
-fn openai_error(provider: &str, status: u16, raw: &serde_json::Value) -> Error {
-    let msg = raw
-        .get("error")
+/// Extract a human-readable message from an OpenAI-shaped error body.
+fn openai_error_message(raw: &serde_json::Value) -> Option<String> {
+    raw.get("error")
         .and_then(|e| {
             e.get("message")
                 .and_then(|m| m.as_str())
                 .or_else(|| e.as_str())
         })
-        .unwrap_or(&raw.to_string())
-        .to_owned();
-    Error::provider(provider, status, msg)
+        .map(str::to_owned)
+        .or_else(|| Some(raw.to_string()))
+}
+
+async fn error_from_response(provider: &str, resp: reqwest::Response) -> Error {
+    crate::error::error_from_response(provider, resp, openai_error_message).await
 }
 
 fn parse_finish_reason(s: &str) -> FinishReason {

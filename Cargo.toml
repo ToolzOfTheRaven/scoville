@@ -81,3 +81,8 @@ required-features = ["local"]
 name = "integration_copilot"
 path = "tests/integration_copilot.rs"
 required-features = ["copilot", "native-providers"]
+
+[[test]]
+name = "integration_copilot_auth"
+path = "tests/integration_copilot_auth.rs"
+required-features = ["copilot", "native-providers"]

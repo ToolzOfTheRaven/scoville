@@ -1,126 +1,18 @@
+mod common;
+
+use common::{spawn_json_server, spawn_raw_server, spawn_sequence_server};
 use scoville::{
-    AuthProvider, AuthState, Client, InferenceProvider, LoginOptions,
+    AuthProvider, AuthState, Client, InferenceProvider, LoginOptions, RESPONSE_WARNINGS_KEY,
     providers::{
-        AnthropicConfig, AnthropicProvider, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
-        OpenRouterConfig, OpenRouterProvider,
+        OpenAiCompatibleConfig, OpenAiCompatibleProvider, OpenRouterConfig, OpenRouterProvider,
     },
-    types::{ChatRequest, Message, ToolChoice, ToolDefinition},
+    types::{ChatRequest, Message, Reasoning, ThinkingBlock, ToolCall, ToolChoice, ToolDefinition},
 };
 use serde_json::json;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-
-#[derive(Debug)]
-struct CapturedRequest {
-    method: String,
-    path: String,
-    headers: BTreeMap<String, String>,
-    body: String,
-}
-
-async fn spawn_json_server(
-    status: u16,
-    response_body: serde_json::Value,
-) -> (String, tokio::task::JoinHandle<CapturedRequest>) {
-    spawn_raw_server(status, "application/json", response_body.to_string()).await
-}
-
-async fn spawn_raw_server(
-    status: u16,
-    content_type: &str,
-    response_body: String,
-) -> (String, tokio::task::JoinHandle<CapturedRequest>) {
-    let content_type = content_type.to_string();
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test server");
-    let addr = listener.local_addr().expect("local addr");
-
-    let handle = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.expect("accept");
-        let mut buf = Vec::new();
-        let mut header_end = None;
-        let mut content_length = 0usize;
-
-        loop {
-            let mut chunk = [0u8; 1024];
-            let n = socket.read(&mut chunk).await.expect("read");
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
-
-            if header_end.is_none()
-                && let Some(pos) = find_header_end(&buf)
-            {
-                header_end = Some(pos);
-                let headers_text = String::from_utf8_lossy(&buf[..pos]);
-                for line in headers_text.lines() {
-                    if let Some((name, value)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        content_length = value.trim().parse().unwrap_or(0);
-                    }
-                }
-            }
-
-            if let Some(pos) = header_end
-                && buf.len().saturating_sub(pos + 4) >= content_length
-            {
-                break;
-            }
-        }
-
-        let header_end = header_end.unwrap_or(buf.len());
-        let headers_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
-        let mut lines = headers_text.lines();
-        let request_line = lines.next().unwrap_or_default();
-        let mut parts = request_line.split_whitespace();
-        let method = parts.next().unwrap_or_default().to_string();
-        let path = parts.next().unwrap_or_default().to_string();
-
-        let mut headers = BTreeMap::new();
-        for line in lines {
-            if let Some((name, value)) = line.split_once(':') {
-                headers.insert(name.to_ascii_lowercase(), value.trim().to_string());
-            }
-        }
-
-        let body = String::from_utf8_lossy(&buf[(header_end + 4).min(buf.len())..]).to_string();
-        let reason = match status {
-            200 => "OK",
-            401 => "Unauthorized",
-            500 => "Internal Server Error",
-            _ => "Status",
-        };
-        let response = format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            response_body.len(),
-            response_body
-        );
-        socket
-            .write_all(response.as_bytes())
-            .await
-            .expect("write response");
-        socket.shutdown().await.ok();
-
-        CapturedRequest {
-            method,
-            path,
-            headers,
-            body,
-        }
-    });
-
-    (format!("http://{addr}"), handle)
-}
-
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|window| window == b"\r\n\r\n")
-}
 
 #[tokio::test]
 async fn openai_compatible_chat_maps_request_and_response() {
@@ -225,13 +117,7 @@ async fn anthropic_provider_maps_headers_messages_and_tool_calls() {
     )
     .await;
 
-    let provider = AnthropicProvider::new(
-        AnthropicConfig::default()
-            .with_api_key("test-key")
-            .with_base_url(base_url)
-            .with_default_model("claude-test"),
-    )
-    .expect("provider");
+    let provider = common::anthropic_provider(&base_url, "claude-test");
 
     let tool = ToolDefinition {
         name: "lookup".to_string(),
@@ -519,4 +405,216 @@ fn max_redirects_is_omitted_unless_it_is_set() {
     // A config that predates the field still deserializes.
     let back: OpenAiCompatibleConfig = serde_json::from_str(&json).expect("deserialize");
     assert_eq!(back.max_redirects, Some(5));
+}
+
+/// B1: extended thinking and temperature are mutually exclusive on Anthropic.
+/// The outgoing body must drop temperature, and the response must carry a
+/// warning so the harness knows the knob was ignored.
+#[tokio::test]
+async fn anthropic_thinking_suppresses_temperature_and_warns() {
+    let (base_url, handle) = spawn_json_server(
+        200,
+        json!({"model": "claude-test", "content": [{"type": "text", "text": "ok"}]}),
+    )
+    .await;
+
+    let provider = common::anthropic_provider(&base_url, "claude-test");
+
+    let request = ChatRequest::new(vec![Message::user("think hard")])
+        .temperature(0.7)
+        .reasoning(Reasoning::budget(2048));
+
+    let response = provider.chat(request).await.expect("chat");
+
+    let captured = handle.await.expect("captured request");
+    let body = captured.body_json();
+    assert!(
+        body.get("temperature").is_none(),
+        "temperature must not ride along with thinking: {body}"
+    );
+    assert_eq!(body["thinking"]["type"], "enabled");
+    assert_eq!(body["thinking"]["budget_tokens"], 2048);
+    // max_tokens was unset, so Scoville raises it above the budget.
+    assert!(body["max_tokens"].as_u64().expect("max_tokens") > 2048);
+
+    let warnings = response.warnings();
+    assert!(
+        warnings.iter().any(|w| w.contains("temperature omitted")),
+        "expected temperature warning, got {warnings:?}"
+    );
+    assert!(
+        response
+            .raw
+            .as_ref()
+            .and_then(|raw| raw.get(RESPONSE_WARNINGS_KEY))
+            .is_some(),
+        "warnings must survive in raw under {RESPONSE_WARNINGS_KEY}"
+    );
+}
+
+/// B2: parallel tool results must land in ONE user message, and a system
+/// message interleaved between them is hoisted instead of splitting the run.
+#[tokio::test]
+async fn anthropic_coalesces_parallel_tool_results_on_the_wire() {
+    let (base_url, handle) = spawn_json_server(
+        200,
+        json!({"model": "claude-test", "content": [{"type": "text", "text": "ok"}]}),
+    )
+    .await;
+
+    let provider = common::anthropic_provider(&base_url, "claude-test");
+
+    let mut assistant = Message::assistant("calling both");
+    assistant.tool_calls = vec![
+        ToolCall {
+            id: "tu_1".to_owned(),
+            name: "lookup".to_owned(),
+            arguments: r#"{"q":"a"}"#.to_owned(),
+        },
+        ToolCall {
+            id: "tu_2".to_owned(),
+            name: "lookup".to_owned(),
+            arguments: r#"{"q":"b"}"#.to_owned(),
+        },
+    ];
+
+    let request = ChatRequest::new(vec![
+        Message::system("rules"),
+        Message::user("do both"),
+        assistant,
+        Message::tool("tu_1", "result a"),
+        Message::system("mid-run note"),
+        Message::tool("tu_2", "result b"),
+        Message::user("thanks"),
+    ]);
+
+    let response = provider.chat(request).await.expect("chat");
+    assert_eq!(response.text(), "ok");
+
+    let body = handle.await.expect("captured request").body_json();
+    assert_eq!(body["system"], "rules\n\nmid-run note");
+
+    let messages = body["messages"].as_array().expect("messages array");
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[0]["role"], "user");
+
+    // The assistant turn carries both tool_use blocks.
+    let blocks = messages[1]["content"].as_array().expect("assistant blocks");
+    let tool_uses: Vec<_> = blocks.iter().filter(|b| b["type"] == "tool_use").collect();
+    assert_eq!(tool_uses.len(), 2);
+    assert_eq!(tool_uses[0]["id"], "tu_1");
+    assert_eq!(tool_uses[1]["id"], "tu_2");
+
+    // ONE user message carries both tool_results, in order.
+    let results = messages[2]["content"]
+        .as_array()
+        .expect("tool results array");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["type"], "tool_result");
+    assert_eq!(results[0]["tool_use_id"], "tu_1");
+    assert_eq!(results[1]["tool_use_id"], "tu_2");
+
+    assert_eq!(messages[3]["role"], "user");
+    assert_eq!(messages[3]["content"], "thanks");
+}
+
+/// B3: a signed thinking block must be replayed on the wire with its
+/// signature, or Anthropic rejects the follow-up turn.
+#[tokio::test]
+async fn anthropic_replays_signed_thinking_blocks() {
+    let (base_url, handle) = spawn_sequence_server(vec![
+        (
+            200,
+            "application/json".to_owned(),
+            json!({
+                "model": "claude-test",
+                "content": [
+                    {"type": "thinking", "thinking": "pondering", "signature": "sig-1"},
+                    {"type": "text", "text": "ok"}
+                ]
+            })
+            .to_string(),
+        ),
+        (
+            200,
+            "application/json".to_owned(),
+            json!({
+                "model": "claude-test",
+                "content": [{"type": "text", "text": "again"}]
+            })
+            .to_string(),
+        ),
+    ])
+    .await;
+
+    let provider = common::anthropic_provider(&base_url, "claude-test");
+
+    let first = provider
+        .chat(ChatRequest::new(vec![Message::user("think")]))
+        .await
+        .expect("first chat");
+    assert_eq!(first.message.thinking_blocks.len(), 1);
+    assert_eq!(
+        first.message.thinking_blocks[0].signature.as_deref(),
+        Some("sig-1")
+    );
+
+    let mut signed_turn = Message::assistant("done");
+    signed_turn.thinking_blocks = vec![ThinkingBlock {
+        text: "pondering".to_owned(),
+        signature: Some("sig-1".to_owned()),
+    }];
+
+    let follow_up = ChatRequest::new(vec![
+        Message::user("think"),
+        signed_turn,
+        Message::user("again"),
+    ]);
+    let _second = provider.chat(follow_up).await.expect("second chat");
+
+    let captured = handle.await.expect("captured requests");
+    assert_eq!(captured.len(), 2);
+    let body = captured[1].body_json();
+    let blocks = body["messages"][1]["content"]
+        .as_array()
+        .expect("assistant blocks");
+    assert_eq!(
+        blocks[0],
+        json!({"type": "thinking", "thinking": "pondering", "signature": "sig-1"})
+    );
+    assert_eq!(blocks[1], json!({"type": "text", "text": "done"}));
+}
+
+/// M15: Anthropic accepts at most 4 stop sequences; extras are trimmed with a
+/// warning instead of a server-side 400.
+#[tokio::test]
+async fn anthropic_caps_stop_sequences_and_warns() {
+    let (base_url, handle) = spawn_json_server(
+        200,
+        json!({"model": "claude-test", "content": [{"type": "text", "text": "ok"}]}),
+    )
+    .await;
+
+    let provider = common::anthropic_provider(&base_url, "claude-test");
+
+    let mut request = ChatRequest::new(vec![Message::user("stop soon")]);
+    request.stop = vec![
+        "a".to_owned(),
+        "b".to_owned(),
+        "c".to_owned(),
+        "d".to_owned(),
+        "e".to_owned(),
+    ];
+
+    let response = provider.chat(request).await.expect("chat");
+
+    let body = handle.await.expect("captured request").body_json();
+    assert_eq!(body["stop_sequences"], json!(["a", "b", "c", "d"]));
+    assert!(
+        response
+            .warnings()
+            .iter()
+            .any(|w| w.contains("stop_sequences truncated")),
+        "trimming must be announced, not silent"
+    );
 }

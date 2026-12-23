@@ -108,13 +108,26 @@ pub fn authorize_url(
 }
 
 /// Tokens from a successful exchange or refresh.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OAuthTokens {
     pub access_token: String,
     /// Present on the first exchange; a refresh may rotate it.
     pub refresh_token: Option<String>,
     /// Absolute Unix-ms expiry, already pulled in by [`EXPIRY_SKEW_MS`].
     pub expires_at_ms: u64,
+}
+
+impl std::fmt::Debug for OAuthTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthTokens")
+            .field("access_token", &"<redacted>")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
 }
 
 impl OAuthTokens {

@@ -3,6 +3,7 @@ use crate::{
     cli_auth::{
         CliCredential, CliLoginSettings, env_var, find_executable, home_dir, nested_string,
         read_json_file, run_cli_command, run_cli_stdout, wait_for_credentials,
+        write_private_json_file,
     },
     error::{Error, Result},
     provider::{
@@ -10,8 +11,8 @@ use crate::{
         ProviderInfo,
     },
     types::{
-        ChatRequest, ChatResponse, Content, ContentPart, FinishReason, Message, ModelInfo, Role,
-        Usage,
+        ChatRequest, ChatResponse, Content, ContentPart, FinishReason, MIN_THINKING_BUDGET,
+        Message, ModelInfo, Role, Usage,
     },
 };
 use async_trait::async_trait;
@@ -31,6 +32,7 @@ const CLAUDE_OAUTH_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token
 const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 /// Beta headers required when using a Claude subscription OAuth token.
 const CLAUDE_OAUTH_BETAS: &str = "claude-code-20250219,oauth-2025-04-20";
+const DEFAULT_CLAUDE_CLI_VERSION: &str = "2.1.0";
 /// `max_tokens` used when the caller did not set one.
 const DEFAULT_MAX_TOKENS: u32 = 1024;
 /// Answer headroom placed above a thinking budget when the caller left
@@ -41,8 +43,9 @@ const DEFAULT_MAX_TOKENS: u32 = 1024;
 const THINKING_MAX_TOKENS_HEADROOM: u32 = 4096;
 
 /// Configuration for the Anthropic Messages API.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AnthropicConfig {
+    #[serde(skip_serializing)]
     pub api_key: Option<String>,
     pub base_url: String,
     pub default_model: String,
@@ -54,6 +57,35 @@ pub struct AnthropicConfig {
     /// Override path for Claude Code's `.credentials.json` file.
     #[serde(default)]
     pub credentials_path: Option<PathBuf>,
+    /// Claude CLI version reported in the `user-agent` header on OAuth requests.
+    ///
+    /// `None` uses the built-in default, which can go stale as Claude Code
+    /// evolves; set this to match your installed CLI.
+    #[serde(default)]
+    pub claude_cli_version: Option<String>,
+    /// Whether [`AuthProvider::logout`] also runs `claude auth logout`.
+    ///
+    /// Defaults to `false`: as a library, scoville clears only its own in-memory
+    /// credentials, never the user's global Claude Code CLI login. Opt in
+    /// explicitly when the host application owns the CLI installation.
+    #[serde(default)]
+    pub logout_cli: bool,
+}
+
+impl std::fmt::Debug for AnthropicConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnthropicConfig")
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("base_url", &self.base_url)
+            .field("default_model", &self.default_model)
+            .field("api_version", &self.api_version)
+            .field("auth_hint", &self.auth_hint)
+            .field("cli_path", &self.cli_path)
+            .field("credentials_path", &self.credentials_path)
+            .field("claude_cli_version", &self.claude_cli_version)
+            .field("logout_cli", &self.logout_cli)
+            .finish()
+    }
 }
 
 impl Default for AnthropicConfig {
@@ -68,6 +100,8 @@ impl Default for AnthropicConfig {
             ),
             cli_path: std::env::var_os("CLAUDE_CLI_PATH").map(PathBuf::from),
             credentials_path: None,
+            claude_cli_version: None,
+            logout_cli: false,
         }
     }
 }
@@ -93,6 +127,15 @@ impl AnthropicConfig {
         self.credentials_path = Some(path.into());
         self
     }
+    pub fn with_claude_cli_version(mut self, version: impl Into<String>) -> Self {
+        self.claude_cli_version = Some(version.into());
+        self
+    }
+    /// Allow [`AuthProvider::logout`] to also sign out of the global Claude CLI.
+    pub fn with_logout_cli(mut self, logout_cli: bool) -> Self {
+        self.logout_cli = logout_cli;
+        self
+    }
 }
 
 /// Anthropic provider (Messages API).
@@ -106,13 +149,25 @@ pub struct AnthropicProvider {
     http: reqwest::Client,
     /// Credentials imported by [`AuthProvider::login`] (shared across clones).
     runtime: Arc<RwLock<Option<CliCredential>>>,
+    /// Last background login failure, surfaced by `auth_status` instead of vanishing.
+    login_error: Arc<RwLock<Option<String>>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum AnthropicAuth {
     ApiKey(String),
     GatewayToken(String),
     OAuth(CliCredential),
+}
+
+impl std::fmt::Debug for AnthropicAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ApiKey(_) => f.write_str("ApiKey(<redacted>)"),
+            Self::GatewayToken(_) => f.write_str("GatewayToken(<redacted>)"),
+            Self::OAuth(cred) => f.debug_tuple("OAuth").field(cred).finish(),
+        }
+    }
 }
 
 impl AnthropicProvider {
@@ -124,6 +179,7 @@ impl AnthropicProvider {
             config,
             http,
             runtime: Arc::new(RwLock::new(None)),
+            login_error: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -138,6 +194,16 @@ impl AnthropicProvider {
     fn endpoint(&self, path: &str) -> Result<Url> {
         let base = self.config.base_url.trim_end_matches('/');
         Ok(Url::parse(&format!("{base}{path}"))?)
+    }
+
+    fn last_login_error(&self) -> Option<String> {
+        self.login_error.read().ok().and_then(|guard| guard.clone())
+    }
+
+    fn clear_login_error(&self) {
+        if let Ok(mut guard) = self.login_error.write() {
+            *guard = None;
+        }
     }
 
     fn cached_credential(&self) -> Option<CliCredential> {
@@ -340,7 +406,9 @@ impl AnthropicProvider {
         }
         let body: serde_json::Value = resp.json().await.ok()?;
         let token = body.get("access_token")?.as_str()?.to_owned();
-        let mut refreshed = CliCredential::new(token, format!("{} (refreshed)", cred.source))
+        // Keep the original source: a rotated refresh token must be written
+        // back to the same credentials file that supplied it.
+        let mut refreshed = CliCredential::new(token, cred.source.clone())
             .with_user(cred.user.clone().unwrap_or_default());
         if refreshed.user.as_deref() == Some("") {
             refreshed.user = None;
@@ -351,7 +419,32 @@ impl AnthropicProvider {
         if let Some(expires_in) = body.get("expires_in").and_then(|v| v.as_u64()) {
             refreshed = refreshed.with_expiry_secs(crate::cli_auth::now_ms() / 1000 + expires_in);
         }
+        Self::persist_refreshed_credential(cred, &refreshed);
         Some(refreshed)
+    }
+
+    /// Write refreshed OAuth tokens back to the CLI credentials file with
+    /// owner-only permissions, so the next process does not reuse a rotated
+    /// (already consumed) refresh token.
+    fn persist_refreshed_credential(original: &CliCredential, refreshed: &CliCredential) {
+        let Some(path) = original.source.strip_prefix("file:") else {
+            return;
+        };
+        let path = PathBuf::from(path);
+        if let Some(mut value) = read_json_file(&path)
+            && let Some(oauth) = value
+                .get_mut("claudeAiOauth")
+                .and_then(|v| v.as_object_mut())
+        {
+            oauth.insert("accessToken".to_owned(), serde_json::json!(refreshed.token));
+            if let Some(refresh) = &refreshed.refresh_token {
+                oauth.insert("refreshToken".to_owned(), serde_json::json!(refresh));
+            }
+            if let Some(expires) = refreshed.expires_at_ms {
+                oauth.insert("expiresAt".to_owned(), serde_json::json!(expires));
+            }
+            let _ = write_private_json_file(&path, &value);
+        }
     }
 
     /// Sign in without the `claude` CLI: PKCE in the browser, the redirect
@@ -373,6 +466,7 @@ impl AnthropicProvider {
 
         let http = self.http.clone();
         let runtime = self.runtime.clone();
+        let login_error = self.login_error.clone();
         // The verifier travels with the task: it is both the `state` that
         // proves the redirect is ours and the `code_verifier` the token endpoint
         // checks against the challenge.
@@ -385,10 +479,22 @@ impl AnthropicProvider {
                 Ok::<_, Error>(Self::credential_from_tokens(&tokens))
             }
             .await;
-            if let Ok(cred) = outcome
-                && let Ok(mut guard) = runtime.write()
+            let error_text = match outcome {
+                Ok(cred) => match runtime.write() {
+                    Ok(mut guard) => {
+                        *guard = Some(cred);
+                        None
+                    }
+                    Err(_) => {
+                        Some("failed to store imported credential: state lock poisoned".to_owned())
+                    }
+                },
+                Err(e) => Some(e.to_string()),
+            };
+            if let Some(message) = error_text
+                && let Ok(mut guard) = login_error.write()
             {
-                *guard = Some(cred);
+                *guard = Some(message);
             }
         });
 
@@ -448,10 +554,15 @@ impl AnthropicProvider {
                     HeaderValue::from_static(CLAUDE_OAUTH_BETAS),
                 );
                 // Anthropic requires Claude Code client identity headers on OAuth requests.
-                headers.insert(
-                    "user-agent",
-                    HeaderValue::from_static("claude-cli/2.1.0 (external, cli)"),
-                );
+                let version = self
+                    .config
+                    .claude_cli_version
+                    .as_deref()
+                    .unwrap_or(DEFAULT_CLAUDE_CLI_VERSION);
+                let user_agent =
+                    HeaderValue::from_str(&format!("claude-cli/{version} (external, cli)"))
+                        .map_err(|e| Error::Config(format!("invalid Claude CLI version: {e}")))?;
+                headers.insert("user-agent", user_agent);
                 headers.insert("x-app", HeaderValue::from_static("cli"));
             }
         }
@@ -465,13 +576,31 @@ impl AnthropicProvider {
             .unwrap_or_else(|| self.config.default_model.clone())
     }
 
-    fn build_chat_body(&self, request: &ChatRequest) -> serde_json::Value {
+    /// Build the Anthropic request body along with any non-breaking adjustments
+    /// made to satisfy Anthropic's constraints, so responses can report them.
+    fn build_chat_body_with_warnings(
+        &self,
+        request: &ChatRequest,
+    ) -> Result<(serde_json::Value, Vec<String>)> {
+        let mut warnings = Vec::new();
         let model = self.resolve_model(request);
         let (system, messages) = split_system_messages(&request.messages);
-        let thinking_budget = request.reasoning.as_ref().and_then(|r| r.budget_for());
-        let max_tokens = match thinking_budget {
-            Some(budget) => thinking_max_tokens(request.max_tokens, budget),
-            None => request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+        let requested_budget = request.reasoning.as_ref().and_then(|r| r.budget_for());
+        let (max_tokens, thinking_budget) = match requested_budget {
+            Some(budget) => {
+                let (mt, b) = resolve_thinking_limits(request.max_tokens, budget)?;
+                if b < budget {
+                    warnings.push(format!(
+                        "thinking budget clamped from {budget} to {b} to fit max_tokens {mt}"
+                    ));
+                } else if request.max_tokens.is_none() {
+                    warnings.push(format!(
+                        "max_tokens raised to {mt} to clear thinking budget {budget}"
+                    ));
+                }
+                (mt, Some(b))
+            }
+            None => (request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS), None),
         };
         let mut body = serde_json::json!({
             "model": model,
@@ -480,6 +609,7 @@ impl AnthropicProvider {
         });
         // Extended thinking is opt-in: without this block Anthropic emits no
         // `thinking_delta` at all, so the stream side would never fire.
+        let thinking_enabled = thinking_budget.is_some();
         if let Some(budget) = thinking_budget {
             body["thinking"] = serde_json::json!({
                 "type": "enabled",
@@ -489,14 +619,28 @@ impl AnthropicProvider {
         if let Some(system) = system {
             body["system"] = serde_json::json!(system);
         }
+        // Temperature is incompatible with extended thinking on Anthropic.
         if let Some(t) = request.temperature {
-            body["temperature"] = serde_json::json!(t);
+            if thinking_enabled {
+                warnings
+                    .push("temperature omitted: incompatible with extended thinking".to_owned());
+            } else {
+                body["temperature"] = serde_json::json!(t);
+            }
         }
         if let Some(p) = request.top_p {
             body["top_p"] = serde_json::json!(p);
         }
         if !request.stop.is_empty() {
-            body["stop_sequences"] = serde_json::json!(request.stop);
+            // Anthropic accepts at most 4 stop sequences.
+            let stop: Vec<String> = request.stop.iter().take(4).cloned().collect();
+            if stop.len() < request.stop.len() {
+                warnings.push(format!(
+                    "stop_sequences truncated from {} to Anthropic's limit of 4",
+                    request.stop.len()
+                ));
+            }
+            body["stop_sequences"] = serde_json::json!(stop);
         }
         if !request.tools.is_empty() {
             body["tools"] = serde_json::json!(
@@ -528,13 +672,14 @@ impl AnthropicProvider {
                 obj.entry(k.clone()).or_insert(v.clone());
             }
         }
-        body
+        Ok((body, warnings))
     }
 
     #[cfg(feature = "streaming")]
     async fn stream_response(
         &self,
         body: serde_json::Value,
+        warnings: Vec<String>,
     ) -> Result<crate::streaming::EventStream> {
         let url = self.endpoint("/v1/messages")?;
         let mut headers = self.headers()?;
@@ -549,10 +694,13 @@ impl AnthropicProvider {
             .json(&body)
             .send()
             .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let raw: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
-            return Err(anthropic_error(status.as_u16(), &raw));
+        if !resp.status().is_success() {
+            return Err(crate::error::error_from_response(
+                "anthropic",
+                resp,
+                anthropic_error_message,
+            )
+            .await);
         }
 
         let fallback_model = self.config.default_model.clone();
@@ -566,6 +714,7 @@ impl AnthropicProvider {
             let mut model = Some(fallback_model);
             let mut text = String::new();
             let mut reasoning_text = String::new();
+            let mut thinking_blocks: Vec<crate::types::ThinkingBlock> = Vec::new();
             let mut tool_calls: BTreeMap<usize, crate::types::ToolCall> = BTreeMap::new();
             let mut input_tokens: Option<u32> = None;
             let mut output_tokens: Option<u32> = None;
@@ -617,22 +766,34 @@ impl AnthropicProvider {
                     }
                     "content_block_start" => {
                         let index = payload.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                        if let Some(block) = payload.get("content_block")
-                            && block.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
-                                let id = block.get("id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-                                let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-                                tool_calls.insert(index, crate::types::ToolCall {
-                                    id: id.clone(),
-                                    name: name.clone(),
-                                    arguments: String::new(),
-                                });
-                                yield crate::types::StreamEvent::ToolCallDelta {
-                                    index,
-                                    id: Some(id),
-                                    name: Some(name),
-                                    arguments_delta: String::new(),
-                                };
+                        if let Some(block) = payload.get("content_block") {
+                            match block.get("type").and_then(|v| v.as_str()) {
+                                Some("tool_use") => {
+                                    let id = block.get("id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                                    let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                                    tool_calls.insert(index, crate::types::ToolCall {
+                                        id: id.clone(),
+                                        name: name.clone(),
+                                        arguments: String::new(),
+                                    });
+                                    yield crate::types::StreamEvent::ToolCallDelta {
+                                        index,
+                                        id: Some(id),
+                                        name: Some(name),
+                                        arguments_delta: String::new(),
+                                    };
+                                }
+                                Some("thinking") => {
+                                    let thinking = block.get("thinking").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                                    let signature = block.get("signature").and_then(|v| v.as_str()).map(|s| s.to_owned());
+                                    if !thinking.is_empty() {
+                                        reasoning_text.push_str(&thinking);
+                                    }
+                                    thinking_blocks.push(crate::types::ThinkingBlock { text: thinking, signature });
+                                }
+                                _ => {}
                             }
+                        }
                     }
                     "content_block_delta" => {
                         if let Some(delta) = payload.get("delta") {
@@ -649,9 +810,24 @@ impl AnthropicProvider {
                                         && !s.is_empty()
                                     {
                                         reasoning_text.push_str(s);
+                                        // also append to current thinking block if any
+                                        if let Some(block) = thinking_blocks.last_mut() {
+                                            block.text.push_str(s);
+                                        }
                                         yield crate::types::StreamEvent::ReasoningDelta {
                                             delta: s.to_owned(),
                                         };
+                                    }
+                                }
+                                Some("signature_delta") => {
+                                    if let Some(sig) = delta.get("signature").and_then(|v| v.as_str())
+                                        && !sig.is_empty()
+                                        && let Some(block) = thinking_blocks.last_mut()
+                                    {
+                                        match &mut block.signature {
+                                            Some(existing) => existing.push_str(sig),
+                                            None => block.signature = Some(sig.to_owned()),
+                                        }
                                     }
                                 }
                                 Some("input_json_delta") => {
@@ -710,7 +886,10 @@ impl AnthropicProvider {
             };
             let mut message = Message::assistant(text);
             message.tool_calls = tool_calls.into_values().collect();
-            if !reasoning_text.is_empty() {
+            if !thinking_blocks.is_empty() {
+                message.thinking_blocks = thinking_blocks.clone();
+                message.reasoning = crate::types::join_thinking_text(&thinking_blocks);
+            } else if !reasoning_text.is_empty() {
                 message.reasoning = Some(reasoning_text);
             }
             yield crate::types::StreamEvent::Done {
@@ -721,7 +900,8 @@ impl AnthropicProvider {
                     finish_reason,
                     usage,
                     raw: last_raw,
-                },
+                }
+                .with_warnings(warnings),
             };
         }))
     }
@@ -755,26 +935,29 @@ impl InferenceProvider for AnthropicProvider {
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
         // Anthropic has a models API; fall back to configured default if unavailable.
+        let model = &self.config.default_model;
+        let fallback = |warning: &dyn std::fmt::Display| fallback_models(model, warning);
         let url = match self.endpoint("/v1/models") {
             Ok(u) => u,
-            Err(_) => return Ok(vec![default_model_info(&self.config.default_model)]),
+            Err(e) => return Ok(fallback(&e)),
         };
         let headers = match self.ensure_auth().await.and_then(|_| self.headers()) {
             Ok(h) => h,
-            Err(_) => return Ok(vec![default_model_info(&self.config.default_model)]),
+            Err(e) => return Ok(fallback(&e)),
         };
         let resp = match self.http.get(url).headers(headers).send().await {
             Ok(r) => r,
-            Err(_) => return Ok(vec![default_model_info(&self.config.default_model)]),
+            Err(e) => return Ok(fallback(&e)),
         };
-        let status = resp.status();
+        if !resp.status().is_success() {
+            let err =
+                crate::error::error_from_response("anthropic", resp, anthropic_error_message).await;
+            return Ok(fallback(&err));
+        }
         let body: serde_json::Value = match resp.json().await {
             Ok(b) => b,
-            Err(_) => return Ok(vec![default_model_info(&self.config.default_model)]),
+            Err(e) => return Ok(fallback(&e)),
         };
-        if !status.is_success() {
-            return Ok(vec![default_model_info(&self.config.default_model)]);
-        }
         let models = body
             .get("data")
             .and_then(|v| v.as_array())
@@ -806,7 +989,7 @@ impl InferenceProvider for AnthropicProvider {
 
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
         self.ensure_auth().await?;
-        let body = self.build_chat_body(&request);
+        let (body, warnings) = self.build_chat_body_with_warnings(&request)?;
         let url = self.endpoint("/v1/messages")?;
         let resp = self
             .http
@@ -815,20 +998,25 @@ impl InferenceProvider for AnthropicProvider {
             .json(&body)
             .send()
             .await?;
-        let status = resp.status();
-        let raw: serde_json::Value = resp.json().await?;
-        if !status.is_success() {
-            return Err(anthropic_error(status.as_u16(), &raw));
+        if !resp.status().is_success() {
+            return Err(crate::error::error_from_response(
+                "anthropic",
+                resp,
+                anthropic_error_message,
+            )
+            .await);
         }
-        parse_anthropic_response(raw)
+        let raw: serde_json::Value = resp.json().await?;
+        let response = parse_anthropic_response(raw)?;
+        Ok(response.with_warnings(warnings))
     }
 
     #[cfg(feature = "streaming")]
     async fn chat_stream(&self, request: ChatRequest) -> Result<crate::streaming::EventStream> {
         self.ensure_auth().await?;
-        let mut body = self.build_chat_body(&request);
+        let (mut body, warnings) = self.build_chat_body_with_warnings(&request)?;
         body["stream"] = serde_json::json!(true);
-        self.stream_response(body).await
+        self.stream_response(body, warnings).await
     }
 }
 
@@ -912,6 +1100,25 @@ impl AuthProvider for AnthropicProvider {
             }
         };
 
+        // A background browser login can fail long after `login()` returned a
+        // DeviceCode action. Surface that failure instead of dropping it.
+        if let Some(error) = self.last_login_error() {
+            details.insert("login_error".to_owned(), serde_json::json!(error));
+            if state != AuthState::LoggedIn {
+                let message = message.map_or_else(
+                    || format!("Browser login failed: {error}"),
+                    |m| format!("{m} (last browser login failed: {error})"),
+                );
+                return Ok(AuthStatus {
+                    provider: "anthropic".to_owned(),
+                    state,
+                    user,
+                    message: Some(message),
+                    details,
+                });
+            }
+        }
+
         Ok(AuthStatus {
             provider: "anthropic".to_owned(),
             state,
@@ -974,6 +1181,7 @@ impl AuthProvider for AnthropicProvider {
                 let source = cred.source.clone();
                 let account = cred.user.clone();
                 self.set_runtime_credential(Some(cred));
+                self.clear_login_error();
                 let as_user = account
                     .map(|user| format!(" as {user}"))
                     .unwrap_or_default();
@@ -989,8 +1197,16 @@ impl AuthProvider for AnthropicProvider {
         }
     }
 
+    /// Clear scoville's in-memory credentials.
+    ///
+    /// The global Claude Code CLI login is untouched unless
+    /// [`AnthropicConfig::logout_cli`] was explicitly enabled.
     async fn logout(&self) -> Result<()> {
         self.set_runtime_credential(None);
+        self.clear_login_error();
+        if !self.config.logout_cli {
+            return Ok(());
+        }
         if let Some(bin) = find_executable(
             self.config.cli_path.clone(),
             Some("CLAUDE_CLI_PATH"),
@@ -1012,7 +1228,7 @@ impl AuthProvider for AnthropicProvider {
             Ok(())
         } else {
             Err(Error::Unsupported(
-                "Claude Code CLI not found; clear ~/.claude/.credentials.json or ANTHROPIC_API_KEY manually".to_owned(),
+                "logout_cli is enabled but Claude Code CLI not found; clear ~/.claude/.credentials.json or ANTHROPIC_API_KEY manually".to_owned(),
             ))
         }
     }
@@ -1026,11 +1242,10 @@ fn error_message(raw: &serde_json::Value) -> Option<&str> {
     })
 }
 
-fn anthropic_error(status: u16, raw: &serde_json::Value) -> Error {
-    let msg = error_message(raw)
+fn anthropic_error_message(raw: &serde_json::Value) -> Option<String> {
+    error_message(raw)
         .map(str::to_owned)
-        .unwrap_or_else(|| raw.to_string());
-    Error::provider("anthropic", status, msg)
+        .or_else(|| Some(raw.to_string()))
 }
 
 fn default_model_info(id: &str) -> ModelInfo {
@@ -1044,15 +1259,43 @@ fn default_model_info(id: &str) -> ModelInfo {
     }
 }
 
-/// `max_tokens` for a request carrying a thinking budget.
+/// Single-model fallback with the failure recorded in `raw`, so callers can
+/// tell a broken key/endpoint from a working one that exposes one model.
+fn fallback_models(id: &str, warning: &dyn std::fmt::Display) -> Vec<ModelInfo> {
+    let mut info = default_model_info(id);
+    info.raw = Some(serde_json::json!({"warning": warning.to_string()}));
+    vec![info]
+}
+
+/// Resolve `(max_tokens, budget)` for a request carrying a thinking budget.
 ///
 /// Anthropic rejects the whole request when `max_tokens` does not exceed
-/// `budget_tokens`, so a budget that would swallow the answer ceiling raises
-/// the ceiling instead of failing at the API. A ceiling already above the
-/// budget is left exactly as the caller set it.
-fn thinking_max_tokens(requested: Option<u32>, budget: u32) -> u32 {
-    let floor = budget.saturating_add(THINKING_MAX_TOKENS_HEADROOM);
-    requested.map_or(floor, |max| max.max(floor))
+/// `budget_tokens`. When the caller left `max_tokens` unset, we raise the
+/// ceiling above the budget. When the caller set `max_tokens`, we clamp the
+/// budget down to fit (`max_tokens - headroom`) so we never silently inflate
+/// spend. An impossible ceiling is reported as [`Error::InvalidRequest`]
+/// rather than sent to the API.
+fn resolve_thinking_limits(requested: Option<u32>, budget: u32) -> Result<(u32, u32)> {
+    match requested {
+        None => {
+            let floor = budget.saturating_add(THINKING_MAX_TOKENS_HEADROOM);
+            Ok((floor, budget))
+        }
+        Some(max) => {
+            if max <= MIN_THINKING_BUDGET {
+                return Err(Error::InvalidRequest(format!(
+                    "max_tokens ({max}) is too small for extended thinking (budget >= {MIN_THINKING_BUDGET}, and max_tokens must exceed budget)"
+                )));
+            }
+            let headroom = THINKING_MAX_TOKENS_HEADROOM.min(max.saturating_sub(1));
+            let clamped = max
+                .saturating_sub(headroom)
+                .max(MIN_THINKING_BUDGET)
+                .min(max.saturating_sub(1))
+                .min(budget);
+            Ok((max, clamped))
+        }
+    }
 }
 
 /// Convert unified content to the Anthropic wire shape.
@@ -1117,24 +1360,61 @@ fn image_source(url: &str) -> Option<serde_json::Value> {
 fn split_system_messages(messages: &[Message]) -> (Option<String>, Vec<serde_json::Value>) {
     let mut system_parts: Vec<String> = Vec::new();
     let mut out: Vec<serde_json::Value> = Vec::new();
-    for msg in messages {
+    let mut i = 0;
+    while i < messages.len() {
+        let msg = &messages[i];
         match msg.role {
-            Role::System => system_parts.push(msg.content.text()),
-            Role::User => out.push(serde_json::json!({
-                "role": "user",
-                "content": content_to_anthropic(&msg.content),
-            })),
+            Role::System => {
+                system_parts.push(msg.content.text());
+                i += 1;
+            }
+            Role::User => {
+                out.push(serde_json::json!({
+                    "role": "user",
+                    "content": content_to_anthropic(&msg.content),
+                }));
+                i += 1;
+            }
             Role::Assistant => {
+                let has_thinking = !msg.thinking_blocks.is_empty()
+                    || msg.reasoning.as_ref().is_some_and(|s| !s.is_empty());
                 // Plain-text turns keep the string form every server accepts;
-                // Parts or tool calls need the block array.
-                if msg.tool_calls.is_empty() && matches!(msg.content, Content::Text(_)) {
+                // Parts, tool calls, or thinking blocks need the block array.
+                if !has_thinking
+                    && msg.tool_calls.is_empty()
+                    && matches!(msg.content, Content::Text(_))
+                {
                     out.push(serde_json::json!({"role":"assistant","content": msg.content.text()}));
                 } else {
-                    let mut blocks: Vec<serde_json::Value> =
-                        match content_to_anthropic(&msg.content) {
-                            serde_json::Value::Array(items) => items,
-                            other => vec![other],
-                        };
+                    let mut blocks: Vec<serde_json::Value> = Vec::new();
+                    // Thinking blocks must be replayed with signatures.
+                    if !msg.thinking_blocks.is_empty() {
+                        for b in &msg.thinking_blocks {
+                            let mut block =
+                                serde_json::json!({"type":"thinking","thinking": b.text});
+                            if let Some(sig) = &b.signature {
+                                block["signature"] = serde_json::json!(sig);
+                            }
+                            blocks.push(block);
+                        }
+                    } else if let Some(reasoning) = &msg.reasoning
+                        && !reasoning.is_empty()
+                    {
+                        blocks.push(serde_json::json!({"type":"thinking","thinking": reasoning}));
+                    }
+                    match content_to_anthropic(&msg.content) {
+                        serde_json::Value::Array(items) => blocks.extend(items),
+                        other => {
+                            // preserve non-empty text string as a text block
+                            if let Some(s) = other.as_str() {
+                                if !s.is_empty() {
+                                    blocks.push(serde_json::json!({"type":"text","text":s}));
+                                }
+                            } else {
+                                blocks.push(other);
+                            }
+                        }
+                    }
                     for tc in &msg.tool_calls {
                         let input = serde_json::from_str::<serde_json::Value>(&tc.arguments)
                             .unwrap_or_else(|_| serde_json::json!({"_raw": tc.arguments}));
@@ -1145,13 +1425,33 @@ fn split_system_messages(messages: &[Message]) -> (Option<String>, Vec<serde_jso
                     }
                     out.push(serde_json::json!({"role":"assistant","content": blocks}));
                 }
+                i += 1;
             }
             Role::Tool => {
                 // Anthropic expects tool results as a user message with tool_result blocks.
-                out.push(serde_json::json!({
-                    "role":"user",
-                    "content":[{"type":"tool_result","tool_use_id": msg.tool_call_id.clone().unwrap_or_default(), "content": msg.content.text()}]
-                }));
+                // Consecutive tool results must be coalesced into one user message; a
+                // system message interleaved between them is hoisted rather than
+                // allowed to split the run, since tool_result blocks must immediately
+                // follow their tool_use.
+                let mut tool_results: Vec<serde_json::Value> = Vec::new();
+                while i < messages.len() {
+                    match messages[i].role {
+                        Role::Tool => {
+                            let t = &messages[i];
+                            tool_results.push(serde_json::json!({
+                                "type":"tool_result",
+                                "tool_use_id": t.tool_call_id.clone().unwrap_or_default(),
+                                "content": t.content.text()
+                            }));
+                        }
+                        Role::System => {
+                            system_parts.push(messages[i].content.text());
+                        }
+                        _ => break,
+                    }
+                    i += 1;
+                }
+                out.push(serde_json::json!({"role":"user","content": tool_results}));
             }
         }
     }
@@ -1170,27 +1470,27 @@ fn parse_anthropic_response(raw: serde_json::Value) -> Result<ChatResponse> {
         .unwrap_or("unknown")
         .to_owned();
     let mut text = String::new();
-    let mut reasoning = String::new();
+    let mut thinking_blocks: Vec<crate::types::ThinkingBlock> = Vec::new();
     let mut tool_calls = Vec::new();
     if let Some(content) = raw.get("content").and_then(|v| v.as_array()) {
         for block in content {
             match block.get("type").and_then(|v| v.as_str()) {
                 Some("text") => {
                     if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
-                        if !text.is_empty() {
-                            text.push('\n');
-                        }
                         text.push_str(t);
                     }
                 }
                 Some("thinking") => {
-                    if let Some(t) = block.get("thinking").and_then(|v| v.as_str())
-                        && !t.is_empty()
-                    {
-                        if !reasoning.is_empty() {
-                            reasoning.push('\n');
-                        }
-                        reasoning.push_str(t);
+                    let t = block.get("thinking").and_then(|v| v.as_str()).unwrap_or("");
+                    let signature = block
+                        .get("signature")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_owned());
+                    if !t.is_empty() || signature.is_some() {
+                        thinking_blocks.push(crate::types::ThinkingBlock {
+                            text: t.to_owned(),
+                            signature,
+                        });
                     }
                 }
                 Some("tool_use") => {
@@ -1221,8 +1521,9 @@ fn parse_anthropic_response(raw: serde_json::Value) -> Result<ChatResponse> {
     }
     let mut message = Message::assistant(text);
     message.tool_calls = tool_calls;
-    if !reasoning.is_empty() {
-        message.reasoning = Some(reasoning);
+    if !thinking_blocks.is_empty() {
+        message.reasoning = crate::types::join_thinking_text(&thinking_blocks);
+        message.thinking_blocks = thinking_blocks;
     }
 
     let finish_reason = raw
@@ -1278,6 +1579,12 @@ mod tests {
             .expect("provider")
     }
 
+    fn body(request: &ChatRequest) -> Result<serde_json::Value> {
+        provider()
+            .build_chat_body_with_warnings(request)
+            .map(|(body, _)| body)
+    }
+
     /// A browser login has to yield the same credential shape a CLI import
     /// does, or `headers()` and the refresh path would not see it.
     #[test]
@@ -1322,7 +1629,7 @@ mod tests {
     /// so requests that never asked for it stay byte-identical.
     #[test]
     fn anthropic_omits_thinking_when_not_requested() {
-        let body = provider().build_chat_body(&ChatRequest::new(vec![Message::user("hi")]));
+        let body = body(&ChatRequest::new(vec![Message::user("hi")])).expect("body");
         assert!(body.get("thinking").is_none());
         assert_eq!(body["max_tokens"], json!(DEFAULT_MAX_TOKENS));
     }
@@ -1330,9 +1637,9 @@ mod tests {
     /// The wire shape Anthropic accepts for extended thinking.
     #[test]
     fn anthropic_sends_an_enabled_thinking_block() {
-        let body = provider().build_chat_body(
-            &ChatRequest::new(vec![Message::user("hi")]).reasoning(Reasoning::budget(4096)),
-        );
+        let body =
+            body(&ChatRequest::new(vec![Message::user("hi")]).reasoning(Reasoning::budget(4096)))
+                .expect("body");
         assert_eq!(
             body["thinking"],
             json!({"type": "enabled", "budget_tokens": 4096})
@@ -1343,9 +1650,8 @@ mod tests {
     /// budget. Without that mapping it would silently ask for nothing.
     #[test]
     fn anthropic_maps_effort_onto_a_budget() {
-        let body = provider().build_chat_body(
-            &ChatRequest::new(vec![Message::user("hi")]).reasoning(Reasoning::low()),
-        );
+        let body = body(&ChatRequest::new(vec![Message::user("hi")]).reasoning(Reasoning::low()))
+            .expect("body");
         assert_eq!(
             body["thinking"]["budget_tokens"],
             json!(MIN_THINKING_BUDGET)
@@ -1353,39 +1659,57 @@ mod tests {
     }
 
     /// The 400 this prevents: Anthropic rejects the request when `max_tokens`
-    /// does not exceed `budget_tokens`, because thinking is billed against the
-    /// same ceiling as the answer.
+    /// does not exceed `budget_tokens`. When the caller set a ceiling, we clamp
+    /// the budget down to fit rather than secretly inflating their spend.
     #[test]
-    fn anthropic_raises_max_tokens_above_the_thinking_budget() {
-        let provider = provider();
-        // A ceiling smaller than the budget is raised, not sent and rejected.
-        let raised = provider.build_chat_body(
+    fn anthropic_clamps_thinking_budget_to_caller_max_tokens() {
+        let clamped = body(
             &ChatRequest::new(vec![Message::user("hi")])
-                .max_tokens(1024)
+                .max_tokens(2048)
                 .reasoning(Reasoning::budget(4096)),
-        );
-        assert!(
-            raised["max_tokens"].as_u64().expect("number") > 4096,
-            "ceiling must clear the budget"
-        );
-        // A ceiling already above the budget is left exactly as set.
-        let kept = provider.build_chat_body(
+        )
+        .expect("body");
+        assert_eq!(clamped["max_tokens"], json!(2048));
+        let budget = clamped["thinking"]["budget_tokens"]
+            .as_u64()
+            .expect("number");
+        assert!(budget < 2048, "ceiling must clear the budget");
+        assert!(budget >= MIN_THINKING_BUDGET as u64);
+        // A ceiling that can already fit the budget leaves both untouched.
+        let kept = body(
             &ChatRequest::new(vec![Message::user("hi")])
                 .max_tokens(16_384)
                 .reasoning(Reasoning::budget(4096)),
-        );
+        )
+        .expect("body");
         assert_eq!(kept["max_tokens"], json!(16_384));
+        assert_eq!(kept["thinking"]["budget_tokens"], json!(4096));
+        // When max_tokens was unset, the ceiling rises above the budget.
+        let raised =
+            body(&ChatRequest::new(vec![Message::user("hi")]).reasoning(Reasoning::budget(4096)))
+                .expect("body");
+        assert!(raised["max_tokens"].as_u64().expect("number") > 4096);
+        // An impossible ceiling is rejected locally.
+        assert!(
+            body(
+                &ChatRequest::new(vec![Message::user("hi")])
+                    .max_tokens(512)
+                    .reasoning(Reasoning::budget(4096)),
+            )
+            .is_err()
+        );
     }
 
     /// An explicit `extra` passthrough still wins over the derived thinking
     /// block, so callers can reach shapes Scoville does not model yet.
     #[test]
     fn anthropic_extra_cannot_clobber_a_known_field() {
-        let body = provider().build_chat_body(
+        let body = body(
             &ChatRequest::new(vec![Message::user("hi")])
                 .extra("model", json!("sneaky"))
                 .extra("thinking", json!({"type": "disabled"})),
-        );
+        )
+        .expect("body");
         assert_eq!(
             body["model"],
             json!(AnthropicConfig::default().default_model)
@@ -1632,5 +1956,27 @@ mod tests {
         );
         assert!(headers.get(AUTHORIZATION).is_none());
         assert!(headers.get("anthropic-beta").is_none());
+    }
+
+    /// A system message wedged between parallel tool results must not split
+    /// them into separate user messages: Anthropic requires all tool_result
+    /// blocks to follow their tool_use together.
+    #[test]
+    fn interleaved_system_messages_do_not_split_tool_results() {
+        let first = Message::tool("a", "one");
+        let second = Message::tool("b", "two");
+        let (system, messages) = split_system_messages(&[
+            Message::system("rules"),
+            first,
+            Message::system("note"),
+            second,
+        ]);
+        assert_eq!(system.as_deref(), Some("rules\n\nnote"));
+        assert_eq!(messages.len(), 1, "one user message for both results");
+        assert_eq!(messages[0]["role"], "user");
+        let blocks = messages[0]["content"].as_array().expect("blocks");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["tool_use_id"], "a");
+        assert_eq!(blocks[1]["tool_use_id"], "b");
     }
 }

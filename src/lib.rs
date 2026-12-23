@@ -114,6 +114,6 @@ pub use provider::{
 pub use streaming::{EventStream, SseDecoder, SseEvent, sse_events};
 pub use types::{
     ChatRequest, ChatResponse, Content, ContentPart, FinishReason, Message, ModelCapability,
-    ModelInfo, Reasoning, ReasoningEffort, ResponseFormat, Role, StreamEvent, ToolCall, ToolChoice,
-    ToolDefinition, Usage,
+    ModelInfo, RESPONSE_WARNINGS_KEY, Reasoning, ReasoningEffort, ResponseFormat, Role,
+    StreamEvent, ThinkingBlock, ToolCall, ToolChoice, ToolDefinition, Usage,
 };

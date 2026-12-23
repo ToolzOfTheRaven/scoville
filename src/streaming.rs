@@ -20,8 +20,8 @@ pub struct SseEvent {
 
 /// Incremental decoder for SSE byte chunks.
 ///
-/// Handles `\n` and `\r\n` line endings, multi-line `data:` fields, comments,
-/// and arbitrary chunk boundaries.
+/// Handles `\n`, `\r\n`, and lone `\r` line endings, multi-line `data:`
+/// fields, comments, and arbitrary chunk boundaries.
 #[derive(Debug, Default)]
 pub struct SseDecoder {
     /// Raw bytes, not decoded text. See `push_bytes` for why.
@@ -79,13 +79,20 @@ impl SseDecoder {
     }
 
     /// Byte offset of the next line break, and how many bytes it occupies.
+    ///
+    /// A trailing `\r` waits for the next byte: it is either the first half of
+    /// `\r\n` or the SSE spec's lone-CR terminator, and we cannot tell which
+    /// until that byte arrives.
     fn find_line_break(&self) -> Option<(usize, usize)> {
         for (i, byte) in self.buffer.iter().enumerate() {
             if *byte == b'\n' {
                 return Some((i, 1));
             }
-            if *byte == b'\r' && i + 1 < self.buffer.len() && self.buffer[i + 1] == b'\n' {
-                return Some((i, 2));
+            if *byte == b'\r' {
+                if i + 1 == self.buffer.len() {
+                    return None;
+                }
+                return Some((i, if self.buffer[i + 1] == b'\n' { 2 } else { 1 }));
             }
         }
         None
@@ -158,6 +165,19 @@ mod tests {
                 data: "{\"a\":1}\n\"tail\"".into(),
             }]
         );
+    }
+
+    #[test]
+    fn decoder_handles_lone_cr_line_breaks() {
+        let mut decoder = SseDecoder::default();
+        assert!(
+            decoder.push_bytes(b"data: first\r").is_empty(),
+            "trailing CR waits"
+        );
+        let events = decoder.push_bytes(b"\rdata: second\r\n\r\n");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].data, "first");
+        assert_eq!(events[1].data, "second");
     }
 
     #[test]

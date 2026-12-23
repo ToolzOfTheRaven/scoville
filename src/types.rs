@@ -32,7 +32,7 @@ impl Content {
                     _ => None,
                 })
                 .collect::<Vec<_>>()
-                .join(""),
+                .join("\n"),
         }
     }
 }
@@ -57,6 +57,18 @@ pub enum ContentPart {
     Json { value: serde_json::Value },
 }
 
+/// A structured thinking/reasoning block.
+///
+/// Anthropic signs thinking blocks; the signature must be echoed back on
+/// subsequent requests or the API rejects the turn. Other providers may leave
+/// `signature` empty.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThinkingBlock {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
 /// A chat message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
@@ -70,6 +82,9 @@ pub struct Message {
     /// conversation — without parsing it back out of the visible reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
+    /// Structured thinking blocks (preserves signatures for round-tripping).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thinking_blocks: Vec<ThinkingBlock>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -86,11 +101,19 @@ impl Message {
             role,
             content: content.into(),
             reasoning: None,
+            thinking_blocks: Vec::new(),
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
             metadata: BTreeMap::new(),
         }
+    }
+
+    /// Attach structured thinking blocks and keep the flat `reasoning` view in sync.
+    pub fn with_thinking_blocks(mut self, blocks: Vec<ThinkingBlock>) -> Self {
+        self.reasoning = join_thinking_text(&blocks);
+        self.thinking_blocks = blocks;
+        self
     }
     pub fn system(content: impl Into<Content>) -> Self {
         Self::new(Role::System, content)
@@ -116,6 +139,17 @@ pub struct ToolDefinition {
     pub description: Option<String>,
     /// JSON Schema for arguments.
     pub parameters: serde_json::Value,
+}
+
+/// Join thinking block texts into the flat `reasoning` view.
+pub fn join_thinking_text(blocks: &[ThinkingBlock]) -> Option<String> {
+    let text = blocks
+        .iter()
+        .map(|b| b.text.as_str())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("");
+    if text.is_empty() { None } else { Some(text) }
 }
 
 /// A tool call requested by the model.
@@ -441,9 +475,50 @@ pub struct ChatResponse {
     pub raw: Option<serde_json::Value>,
 }
 
+/// Key under which non-breaking request adjustments are recorded in
+/// [`ChatResponse::raw`].
+pub const RESPONSE_WARNINGS_KEY: &str = "_scoville_warnings";
+
 impl ChatResponse {
     pub fn text(&self) -> String {
         self.message.content.text()
+    }
+
+    /// Attach non-breaking diagnostics about how the request was adapted for
+    /// this provider (e.g. a thinking budget clamped to `max_tokens`).
+    ///
+    /// Stored in `raw` so adding notes never breaks downstream struct literals
+    /// or serialized shapes.
+    pub fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        if warnings.is_empty() {
+            return self;
+        }
+        let raw = self.raw.get_or_insert_with(|| serde_json::json!({}));
+        if let Some(obj) = raw.as_object_mut() {
+            let existing = obj
+                .entry(RESPONSE_WARNINGS_KEY.to_owned())
+                .or_insert_with(|| serde_json::json!([]));
+            if let Some(list) = existing.as_array_mut() {
+                for warning in warnings {
+                    list.push(serde_json::json!(warning));
+                }
+            }
+        }
+        self
+    }
+
+    /// Non-breaking request adjustments reported by the provider, if any.
+    pub fn warnings(&self) -> Vec<String> {
+        self.raw
+            .as_ref()
+            .and_then(|raw| raw.get(RESPONSE_WARNINGS_KEY))
+            .and_then(|v| v.as_array())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Chain-of-thought text, if the provider exposed any.
@@ -456,6 +531,10 @@ impl ChatResponse {
 }
 
 /// A streaming event.
+///
+/// `Done` carries `ChatResponse` by value as part of the public API; boxing it
+/// would break every downstream match arm, so the size difference is intentional.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {

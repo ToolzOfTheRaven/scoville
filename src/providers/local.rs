@@ -94,13 +94,13 @@ impl LocalBackend {
 }
 
 /// Configured local server profile.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LocalProfile {
     pub backend: LocalBackend,
     pub base_url: String,
     #[serde(default)]
     pub default_model: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub api_key: Option<String>,
     /// Per-probe HTTP timeout in milliseconds.
     #[serde(default = "default_probe_timeout_ms")]
@@ -109,6 +109,18 @@ pub struct LocalProfile {
 
 fn default_probe_timeout_ms() -> u64 {
     DEFAULT_PROBE_TIMEOUT_MS
+}
+
+impl std::fmt::Debug for LocalProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalProfile")
+            .field("backend", &self.backend)
+            .field("base_url", &self.base_url)
+            .field("default_model", &self.default_model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("probe_timeout_ms", &self.probe_timeout_ms)
+            .finish()
+    }
 }
 
 impl LocalProfile {

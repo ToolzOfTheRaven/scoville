@@ -14,7 +14,7 @@ use std::{
 use tokio::io::{AsyncReadExt, BufReader};
 
 /// A credential discovered from a CLI's environment, config file, or keychain.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CliCredential {
     /// Token value (API/OAuth token, or a token exchanged for an API session).
     pub token: String,
@@ -26,6 +26,24 @@ pub struct CliCredential {
     pub refresh_token: Option<String>,
     /// Optional user/subscription label reported by the CLI.
     pub user: Option<String>,
+    /// Optional API endpoint discovered alongside the token (e.g. Copilot `proxy-ep`).
+    pub endpoint: Option<String>,
+}
+
+impl std::fmt::Debug for CliCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CliCredential")
+            .field("token", &"<redacted>")
+            .field("source", &self.source)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("user", &self.user)
+            .field("endpoint", &self.endpoint)
+            .finish()
+    }
 }
 
 impl CliCredential {
@@ -36,6 +54,7 @@ impl CliCredential {
             expires_at_ms: None,
             refresh_token: None,
             user: None,
+            endpoint: None,
         }
     }
 
@@ -62,6 +81,11 @@ impl CliCredential {
 
     pub fn with_user(mut self, user: impl Into<String>) -> Self {
         self.user = Some(user.into());
+        self
+    }
+
+    pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.endpoint = Some(endpoint.into());
         self
     }
 }
@@ -285,6 +309,46 @@ where
 pub fn read_json_file(path: &Path) -> Option<serde_json::Value> {
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+/// Write a JSON file readable only by its owner (`0o600` on Unix), atomically.
+///
+/// Credential files hold live tokens; a temp file in the same directory plus
+/// rename avoids both a world-readable window and a truncated file on crash.
+pub fn write_private_json_file(path: &Path, value: &serde_json::Value) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("credentials.json");
+    let temp = parent.join(format!(".{file_name}.scoville-{}.tmp", now_ms()));
+    let text = serde_json::to_string_pretty(value)?;
+
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&temp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+    };
+
+    let result = write();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result.map_err(|e| {
+        Error::Auth(format!(
+            "failed to write credentials to '{}': {e}",
+            path.display()
+        ))
+    })
 }
 
 /// Return the first non-empty string value in a JSON object map.

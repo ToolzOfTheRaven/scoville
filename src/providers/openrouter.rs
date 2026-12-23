@@ -14,10 +14,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Configuration for OpenRouter.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OpenRouterConfig {
+    #[serde(skip_serializing)]
     pub api_key: Option<String>,
     /// Optional management key (for key management endpoints; not used for chat).
+    #[serde(skip_serializing)]
     pub management_key: Option<String>,
     pub base_url: String,
     pub default_model: Option<String>,
@@ -26,6 +28,23 @@ pub struct OpenRouterConfig {
     /// Optional app attribution header.
     pub x_title: Option<String>,
     pub auth_hint: Option<String>,
+}
+
+impl std::fmt::Debug for OpenRouterConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenRouterConfig")
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field(
+                "management_key",
+                &self.management_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("base_url", &self.base_url)
+            .field("default_model", &self.default_model)
+            .field("http_referer", &self.http_referer)
+            .field("x_title", &self.x_title)
+            .field("auth_hint", &self.auth_hint)
+            .finish()
+    }
 }
 
 impl Default for OpenRouterConfig {
@@ -194,5 +213,129 @@ impl AuthProvider for OpenRouterProvider {
         Ok(LoginAction::Instruction {
             message: "Create an API key at https://openrouter.ai/keys and set OPENROUTER_API_KEY. Optional: set OPENROUTER_MANAGEMENT_KEY for management endpoints.".to_owned(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Message;
+
+    #[test]
+    fn openrouter_config_never_prints_or_serializes_secrets() {
+        let cfg = OpenRouterConfig::default()
+            .with_api_key("or-secret-key")
+            .with_management_key("or-secret-management");
+        let debug = format!("{cfg:?}");
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        for text in [&debug, &json] {
+            assert!(!text.contains("or-secret-key"), " leaked: {text}");
+            assert!(!text.contains("or-secret-management"), " leaked: {text}");
+        }
+        assert!(debug.contains("<redacted>"), "redaction visible: {debug}");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert!(
+            value.get("api_key").is_none(),
+            "secret field serialized: {json}"
+        );
+        assert!(
+            value.get("management_key").is_none(),
+            "secret field serialized: {json}"
+        );
+    }
+
+    #[test]
+    fn openrouter_provider_forwards_attribution_and_settings() {
+        let provider = OpenRouterProvider::new(
+            OpenRouterConfig::default()
+                .with_api_key("or-key")
+                .with_management_key("or-manage")
+                .with_base_url("https://router.test/api/v1")
+                .with_default_model("openai/gpt-test")
+                .with_http_referer("https://app.test")
+                .with_x_title("Harness"),
+        )
+        .expect("provider");
+        let inner = provider.inner.config();
+        assert_eq!(inner.api_key.as_deref(), Some("or-key"));
+        assert_eq!(inner.base_url, "https://router.test/api/v1");
+        assert_eq!(inner.default_model.as_deref(), Some("openai/gpt-test"));
+        assert_eq!(
+            inner.extra_headers.get("HTTP-Referer").map(String::as_str),
+            Some("https://app.test")
+        );
+        assert_eq!(
+            inner.extra_headers.get("X-Title").map(String::as_str),
+            Some("Harness")
+        );
+
+        let info = provider.info();
+        assert!(info.requires_auth);
+        assert!(info.capabilities.iter().any(|c| c == "model_listing"));
+        assert_eq!(info.base_url.as_deref(), Some("https://router.test/api/v1"));
+    }
+
+    fn without_api_key() -> OpenRouterConfig {
+        OpenRouterConfig {
+            api_key: None,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn openrouter_auth_status_and_login_report_key_state() {
+        let missing = OpenRouterProvider::new(without_api_key().with_management_key("or-manage"))
+            .expect("provider");
+        let status = missing.auth_status().await.expect("status");
+        assert_eq!(status.state, AuthState::LoggedOut);
+        assert_eq!(
+            status
+                .details
+                .get("management_key_configured")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert!(matches!(
+            missing.login(LoginOptions::default()).await.expect("login"),
+            LoginAction::Instruction { message } if message.contains("OPENROUTER_API_KEY")
+        ));
+
+        let ready = OpenRouterProvider::new(OpenRouterConfig::default().with_api_key("or-key"))
+            .expect("provider");
+        assert_eq!(
+            ready.auth_status().await.expect("status").state,
+            AuthState::LoggedIn
+        );
+    }
+
+    #[tokio::test]
+    async fn openrouter_chat_requires_an_api_key() {
+        let provider = OpenRouterProvider::new(without_api_key()).expect("provider");
+        let err = provider
+            .chat(ChatRequest::new(vec![Message::user("hi")]))
+            .await
+            .expect_err("no key must be rejected locally");
+        assert!(
+            matches!(err, Error::Auth(_)),
+            "expected an Auth error, got {err:?}"
+        );
+        assert!(err.to_string().contains("OPENROUTER_API_KEY"));
+    }
+
+    #[cfg(feature = "streaming")]
+    #[tokio::test]
+    async fn openrouter_stream_requires_an_api_key() {
+        let provider = OpenRouterProvider::new(without_api_key()).expect("provider");
+        let err = match provider
+            .chat_stream(ChatRequest::new(vec![Message::user("hi")]))
+            .await
+        {
+            Ok(_) => panic!("no key must be rejected locally"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, Error::Auth(_)),
+            "expected an Auth error, got {err:?}"
+        );
     }
 }

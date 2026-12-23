@@ -1,112 +1,15 @@
+mod common;
+
+use common::{spawn_raw_server, spawn_sequence_server, sse};
 use futures_util::StreamExt;
 use scoville::{
     Client, InferenceProvider, LoginOptions, StreamEvent,
     providers::{
-        AnthropicConfig, AnthropicProvider, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
-        OpenRouterConfig, OpenRouterProvider,
+        OpenAiCompatibleConfig, OpenAiCompatibleProvider, OpenRouterConfig, OpenRouterProvider,
     },
-    types::{ChatRequest, Message},
+    types::{ChatRequest, FinishReason, Message, Reasoning},
 };
 use serde_json::json;
-use std::collections::BTreeMap;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-
-#[derive(Debug)]
-struct CapturedRequest {
-    method: String,
-    path: String,
-    headers: BTreeMap<String, String>,
-    body: String,
-}
-
-/// Serves a fixed response once and returns the captured request.
-async fn spawn_sse_server(
-    status: u16,
-    content_type: &str,
-    body: String,
-) -> (String, tokio::task::JoinHandle<CapturedRequest>) {
-    let content_type = content_type.to_string();
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test server");
-    let addr = listener.local_addr().expect("local addr");
-
-    let handle = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.expect("accept");
-        let mut buf = Vec::new();
-        let mut header_end = None;
-        let mut content_length = 0usize;
-
-        loop {
-            let mut chunk = [0u8; 1024];
-            let n = socket.read(&mut chunk).await.expect("read");
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if header_end.is_none()
-                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-            {
-                header_end = Some(pos);
-                for line in String::from_utf8_lossy(&buf[..pos]).lines() {
-                    if let Some((name, value)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        content_length = value.trim().parse().unwrap_or(0);
-                    }
-                }
-            }
-            if let Some(pos) = header_end
-                && buf.len().saturating_sub(pos + 4) >= content_length
-            {
-                break;
-            }
-        }
-
-        let header_end = header_end.unwrap_or(buf.len());
-        let headers_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
-        let mut lines = headers_text.lines();
-        let mut parts = lines.next().unwrap_or_default().split_whitespace();
-        let method = parts.next().unwrap_or_default().to_string();
-        let path = parts.next().unwrap_or_default().to_string();
-        let mut headers = BTreeMap::new();
-        for line in lines {
-            if let Some((name, value)) = line.split_once(':') {
-                headers.insert(name.to_ascii_lowercase(), value.trim().to_string());
-            }
-        }
-        let body_request =
-            String::from_utf8_lossy(&buf[(header_end + 4).min(buf.len())..]).to_string();
-
-        let reason = match status {
-            200 => "OK",
-            401 => "Unauthorized",
-            500 => "Internal Server Error",
-            _ => "Status",
-        };
-        let response = format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        socket.write_all(response.as_bytes()).await.expect("write");
-        socket.shutdown().await.ok();
-
-        CapturedRequest {
-            method,
-            path,
-            headers,
-            body: body_request,
-        }
-    });
-
-    (format!("http://{addr}"), handle)
-}
-
-fn sse(event: &str, data: &str) -> String {
-    format!("event: {event}\ndata: {data}\n\n")
-}
 
 #[tokio::test]
 async fn openai_compatible_streams_text_tool_calls_usage_and_done() {
@@ -164,7 +67,7 @@ async fn openai_compatible_streams_text_tool_calls_usage_and_done() {
     ]
     .concat();
 
-    let (base_url, handle) = spawn_sse_server(200, "text/event-stream", sse_body).await;
+    let (base_url, handle) = spawn_raw_server(200, "text/event-stream", sse_body).await;
 
     let provider = OpenAiCompatibleProvider::new(
         OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
@@ -256,14 +159,8 @@ async fn anthropic_streams_text_and_tool_use_and_done() {
     ]
     .concat();
 
-    let (base_url, handle) = spawn_sse_server(200, "text/event-stream", sse_body).await;
-    let provider = AnthropicProvider::new(
-        AnthropicConfig::default()
-            .with_api_key("test-key")
-            .with_base_url(base_url)
-            .with_default_model("claude-stream"),
-    )
-    .expect("provider");
+    let (base_url, handle) = spawn_raw_server(200, "text/event-stream", sse_body).await;
+    let provider = common::anthropic_provider(&base_url, "claude-stream");
 
     let mut stream = provider
         .chat_stream(ChatRequest::new(vec![Message::user("find rust")]))
@@ -324,7 +221,7 @@ async fn client_chat_stream_routes_and_rewrites_provider_for_openrouter() {
     ]
     .concat();
 
-    let (base_url, handle) = spawn_sse_server(200, "text/event-stream", sse_body).await;
+    let (base_url, handle) = spawn_raw_server(200, "text/event-stream", sse_body).await;
     let mut client = Client::new();
     client.register_auth_provider(
         OpenRouterProvider::new(
@@ -373,7 +270,7 @@ async fn client_chat_stream_routes_and_rewrites_provider_for_openrouter() {
 
 #[tokio::test]
 async fn streaming_surfaces_http_errors_and_sse_error_events() {
-    let (error_url, _) = spawn_sse_server(
+    let (error_url, _) = spawn_raw_server(
         401,
         "application/json",
         json!({"error": {"message": "bad streaming key"}}).to_string(),
@@ -396,7 +293,7 @@ async fn streaming_surfaces_http_errors_and_sse_error_events() {
         "error",
         &json!({"error": {"message": "stream interrupted"}}).to_string(),
     );
-    let (base_url, _) = spawn_sse_server(200, "text/event-stream", sse_body).await;
+    let (base_url, _) = spawn_raw_server(200, "text/event-stream", sse_body).await;
     let provider = OpenAiCompatibleProvider::new(
         OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
             .with_default_model("stream-model"),
@@ -446,7 +343,7 @@ async fn openai_compatible_streams_reasoning_deltas() {
     ]
     .concat();
 
-    let (base_url, _handle) = spawn_sse_server(200, "text/event-stream", sse_body).await;
+    let (base_url, _handle) = spawn_raw_server(200, "text/event-stream", sse_body).await;
     let provider = OpenAiCompatibleProvider::new(
         OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
             .with_default_model("thinker"),
@@ -520,7 +417,7 @@ async fn openai_compatible_without_reasoning_emits_no_reasoning_events() {
     ]
     .concat();
 
-    let (base_url, _handle) = spawn_sse_server(200, "text/event-stream", sse_body).await;
+    let (base_url, _handle) = spawn_raw_server(200, "text/event-stream", sse_body).await;
     let provider = OpenAiCompatibleProvider::new(
         OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
             .with_default_model("plain"),
@@ -583,14 +480,8 @@ async fn anthropic_streams_thinking_deltas() {
     ]
     .concat();
 
-    let (base_url, _handle) = spawn_sse_server(200, "text/event-stream", sse_body).await;
-    let provider = AnthropicProvider::new(
-        AnthropicConfig::default()
-            .with_api_key("test-key")
-            .with_base_url(base_url)
-            .with_default_model("claude-thinker"),
-    )
-    .expect("provider");
+    let (base_url, _handle) = spawn_raw_server(200, "text/event-stream", sse_body).await;
+    let provider = common::anthropic_provider(&base_url, "claude-thinker");
 
     let mut stream = provider
         .chat_stream(ChatRequest::new(vec![Message::user("hi")]))
@@ -617,4 +508,111 @@ async fn anthropic_streams_thinking_deltas() {
         }
         other => panic!("expected Done, got {other:?}"),
     }
+}
+
+/// B3 over the wire: signature_delta must attach to the open thinking block,
+/// and the signed turn must replay with its signature on the next request.
+#[tokio::test]
+async fn anthropic_streams_signature_delta_and_replays_it() {
+    let sse_body = [
+        sse(
+            "message_start",
+            &json!({"type": "message_start", "message": {"model": "claude-thinker", "usage": {"input_tokens": 2}}})
+                .to_string(),
+        ),
+        sse(
+            "content_block_start",
+            &json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "thinking", "thinking": ""}
+            })
+            .to_string(),
+        ),
+        sse(
+            "content_block_delta",
+            &json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "hm"}
+            })
+            .to_string(),
+        ),
+        sse(
+            "content_block_delta",
+            &json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "signature_delta", "signature": "sig-s"}
+            })
+            .to_string(),
+        ),
+        sse(
+            "content_block_delta",
+            &json!({
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "text_delta", "text": "hi"}
+            })
+            .to_string(),
+        ),
+        sse(
+            "message_delta",
+            &json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 3}
+            })
+            .to_string(),
+        ),
+        sse("message_stop", &json!({"type": "message_stop"}).to_string()),
+    ]
+    .concat();
+
+    let (base_url, handle) = spawn_sequence_server(vec![
+        (200, "text/event-stream".to_owned(), sse_body),
+        (
+            200,
+            "application/json".to_owned(),
+            json!({"model": "claude-thinker", "content": [{"type": "text", "text": "ok"}]})
+                .to_string(),
+        ),
+    ])
+    .await;
+
+    let provider = common::anthropic_provider(&base_url, "claude-thinker");
+
+    let request = ChatRequest::new(vec![Message::user("think")]).reasoning(Reasoning::budget(2048));
+    let mut stream = provider.chat_stream(request).await.expect("stream");
+
+    let mut done = None;
+    while let Some(event) = stream.next().await {
+        if let StreamEvent::Done { response } = event.expect("event") {
+            done = Some(response);
+        }
+    }
+    let response = done.expect("stream ended with Done");
+    assert_eq!(response.finish_reason, Some(FinishReason::Stop));
+    let block = response
+        .message
+        .thinking_blocks
+        .first()
+        .expect("thinking block");
+    assert_eq!(block.text, "hm");
+    assert_eq!(block.signature.as_deref(), Some("sig-s"));
+
+    // Replay the signed turn; the follow-up body must carry the signature.
+    let follow_up = ChatRequest::new(vec![Message::user("think"), response.message]);
+    let _second = provider.chat(follow_up).await.expect("second chat");
+
+    let captured = handle.await.expect("captured requests");
+    assert_eq!(captured.len(), 2);
+    let body = captured[1].body_json();
+    let blocks = body["messages"][1]["content"]
+        .as_array()
+        .expect("assistant blocks");
+    assert_eq!(
+        blocks[0],
+        json!({"type": "thinking", "thinking": "hm", "signature": "sig-s"})
+    );
 }

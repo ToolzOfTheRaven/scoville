@@ -379,6 +379,14 @@ impl CopilotProvider {
         if let Some(expires_at) = body.get("expires_at").and_then(|v| v.as_u64()) {
             cred = cred.with_expiry_secs(expires_at.saturating_sub(COPILOT_EXPIRY_SKEW_SECS));
         }
+        // Honor proxy-ep: rewrite proxy.* -> api.* and use it as the API base.
+        if let Some(endpoint) = body
+            .get("proxy-ep")
+            .and_then(|v| v.as_str())
+            .and_then(api_url_from_proxy_ep)
+        {
+            cred = cred.with_endpoint(endpoint);
+        }
         Ok(cred)
     }
 
@@ -403,26 +411,85 @@ impl CopilotProvider {
         Ok(copilot)
     }
 
-    /// Build an OpenAI-compatible provider backed by exchanged Copilot credentials.
-    async fn cli_http_provider(&self) -> Result<OpenAiCompatibleProvider> {
-        let token = self.copilot_credential().await?;
-        let cfg = OpenAiCompatibleConfig::new(
-            "copilot",
-            "GitHub Copilot",
-            self.config.copilot_api_url.clone(),
-        )
-        .with_api_key(token.token)
-        .with_default_model(
-            self.config
-                .default_model
-                .clone()
-                .unwrap_or_else(|| DEFAULT_COPILOT_MODEL.to_owned()),
-        )
-        .with_header("Copilot-Integration-Id", "vscode-chat")
-        .with_header("Editor-Version", "vscode/1.95.3")
-        .with_auth_hint("Authenticated via GitHub Copilot CLI credentials");
-        OpenAiCompatibleProvider::new(cfg)
+    /// Build the OpenAI-compatible config for an exchanged Copilot credential,
+    /// shared by `list_models`, `chat` and `chat_stream`.
+    fn copilot_http_config(
+        &self,
+        token: &CliCredential,
+        request: Option<&ChatRequest>,
+    ) -> OpenAiCompatibleConfig {
+        let base_url = token
+            .endpoint
+            .clone()
+            .unwrap_or_else(|| self.config.copilot_api_url.clone());
+        let mut cfg = OpenAiCompatibleConfig::new("copilot", "GitHub Copilot", base_url)
+            .with_api_key(token.token.clone())
+            .with_default_model(
+                self.config
+                    .default_model
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_COPILOT_MODEL.to_owned()),
+            )
+            .with_header("Copilot-Integration-Id", "vscode-chat")
+            .with_header("Editor-Version", COPILOT_EDITOR_VERSION)
+            .with_header("Editor-Plugin-Version", COPILOT_EDITOR_PLUGIN_VERSION)
+            .with_header("User-Agent", COPILOT_USER_AGENT)
+            .with_auth_hint("Authenticated via GitHub Copilot CLI credentials");
+        if let Some(request) = request {
+            cfg = cfg
+                .with_header("Openai-Intent", "conversation-edits")
+                .with_header("X-Initiator", infer_initiator(&request.messages));
+            if has_image_content(&request.messages) {
+                cfg = cfg.with_header("Copilot-Vision-Request", "true");
+            }
+        }
+        cfg
     }
+
+    /// Build an OpenAI-compatible provider backed by exchanged Copilot credentials.
+    async fn cli_http_provider(&self, request: &ChatRequest) -> Result<OpenAiCompatibleProvider> {
+        let token = self.copilot_credential().await?;
+        OpenAiCompatibleProvider::new(self.copilot_http_config(&token, Some(request)))
+    }
+}
+
+/// Derive the Copilot API base URL from a token exchange `proxy-ep` hostname.
+///
+/// The token exchange returns e.g. `proxy.individual.githubcopilot.com`, while
+/// chat completions go to `https://api.individual.githubcopilot.com`.
+pub(crate) fn api_url_from_proxy_ep(proxy_ep: &str) -> Option<String> {
+    let host = proxy_ep.trim().trim_end_matches('/');
+    if host.is_empty() {
+        return None;
+    }
+    // Accept both a bare host and a full URL, so an endpoint override remains usable.
+    let host = host
+        .strip_prefix("https://")
+        .or_else(|| host.strip_prefix("http://"))
+        .unwrap_or(host);
+    let (scheme, api_host) = if host.starts_with("proxy.") {
+        ("https", host.replacen("proxy.", "api.", 1))
+    } else if host.starts_with("api.") {
+        ("https", host.to_owned())
+    } else {
+        return None;
+    };
+    Some(format!("{scheme}://{api_host}"))
+}
+
+/// Copilot distinguishes human turns from agent/tool follow-ups via `X-Initiator`.
+pub(crate) fn infer_initiator(messages: &[crate::types::Message]) -> &'static str {
+    match messages.last() {
+        Some(msg) if msg.role != crate::types::Role::User => "agent",
+        _ => "user",
+    }
+}
+
+/// Whether any message carries an image part, requiring `Copilot-Vision-Request`.
+pub(crate) fn has_image_content(messages: &[crate::types::Message]) -> bool {
+    messages.iter().any(|m| {
+        matches!(&m.content, crate::types::Content::Parts(parts) if parts.iter().any(|p| matches!(p, crate::types::ContentPart::ImageUrl { .. })))
+    })
 }
 
 #[async_trait]
@@ -465,7 +532,11 @@ impl InferenceProvider for CopilotProvider {
             return inner.list_models().await;
         }
         match &self.config.mode {
-            CopilotMode::Cli => self.cli_http_provider().await?.list_models().await,
+            CopilotMode::Cli => {
+                let token = self.copilot_credential().await?;
+                let cfg = self.copilot_http_config(&token, None);
+                OpenAiCompatibleProvider::new(cfg)?.list_models().await
+            }
             CopilotMode::OpenAiCompatible(_) | CopilotMode::External => Ok(Vec::new()),
         }
     }
@@ -478,7 +549,11 @@ impl InferenceProvider for CopilotProvider {
         }
         match &self.config.mode {
             CopilotMode::Cli => {
-                let mut resp = self.cli_http_provider().await?.chat(request).await?;
+                let mut resp = self
+                    .cli_http_provider(&request)
+                    .await?
+                    .chat(request)
+                    .await?;
                 resp.provider = "copilot".to_owned();
                 Ok(resp)
             }
@@ -491,7 +566,7 @@ impl InferenceProvider for CopilotProvider {
         let inner = if let Some(inner) = &self.inner {
             inner.clone()
         } else if matches!(self.config.mode, CopilotMode::Cli) {
-            self.cli_http_provider().await?
+            self.cli_http_provider(&request).await?
         } else {
             return Err(Self::external_error());
         };
@@ -1084,6 +1159,52 @@ mod tests {
                 .any(|c| c == "external_sdk_required")
         );
         assert!(info.base_url.is_none());
+    }
+
+    #[test]
+    fn proxy_ep_becomes_the_api_base() {
+        assert_eq!(
+            api_url_from_proxy_ep("proxy.individual.githubcopilot.com").as_deref(),
+            Some("https://api.individual.githubcopilot.com")
+        );
+        // A full URL (or a trailing slash) still maps to the api host.
+        assert_eq!(
+            api_url_from_proxy_ep("https://proxy.individual.githubcopilot.com/").as_deref(),
+            Some("https://api.individual.githubcopilot.com")
+        );
+        // An api. host passes straight through.
+        assert_eq!(
+            api_url_from_proxy_ep("api.business.githubcopilot.com").as_deref(),
+            Some("https://api.business.githubcopilot.com")
+        );
+        // Anything else is rejected rather than guessed.
+        assert_eq!(api_url_from_proxy_ep("example.com"), None);
+        assert_eq!(api_url_from_proxy_ep("   "), None);
+    }
+
+    #[test]
+    fn initiator_follows_the_last_message_role() {
+        use crate::types::Message;
+        assert_eq!(infer_initiator(&[Message::user("hi")]), "user");
+        assert_eq!(infer_initiator(&[]), "user");
+        assert_eq!(infer_initiator(&[Message::assistant("working")]), "agent");
+        assert_eq!(infer_initiator(&[Message::tool("t1", "done")]), "agent");
+    }
+
+    #[test]
+    fn vision_header_only_for_image_parts() {
+        use crate::types::{Content, ContentPart, Message};
+        assert!(!has_image_content(&[Message::user("text only")]));
+        let mut with_image = Message::user("look");
+        with_image.content = Content::Parts(vec![
+            ContentPart::Text {
+                text: "see".to_owned(),
+            },
+            ContentPart::ImageUrl {
+                url: "data:image/png;base64,aaa".to_owned(),
+            },
+        ]);
+        assert!(has_image_content(&[with_image]));
     }
 }
 
