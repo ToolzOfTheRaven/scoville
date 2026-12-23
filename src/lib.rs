@@ -47,9 +47,14 @@
 //!
 //! ## Cost estimation
 //!
-//! Scoville ships no price catalog — prices move faster than releases — so
-//! the harness registers a [`ModelPricing`] per (provider, model) pair and
-//! asks [`Client::estimate_cost`] what a response cost. Responses carry cache
+//! [`Client::estimate_cost`] prices a response with no setup: the response
+//! already carries its provider and model, so [`catalog`] resolves the rates
+//! automatically for the built-in providers (Anthropic, OpenRouter, Copilot,
+//! OpenAI). Long-context price tiers and cache rates are applied when the
+//! catalog has them.
+//!
+//! Register a [`ModelPricing`] to override a bundled rate — a negotiated price,
+//! or a model the catalog does not cover. Responses carry cache
 //! buckets when the provider reports them (Anthropic's
 //! `cache_read_input_tokens`, OpenAI's `prompt_tokens_details.cached_tokens`),
 //! so cached tokens are priced at their real rate, not the full input rate.
@@ -58,6 +63,7 @@
 //! ```no_run
 //! # async fn demo(client: &mut scoville::Client) -> scoville::Result<()> {
 //! use scoville::{ModelPricing, types::{ChatRequest, Message}};
+//! // Optional: override the catalog price for this pair.
 //! client.register_pricing(
 //!     "anthropic",
 //!     "claude-sonnet-4-5",
@@ -120,6 +126,7 @@
 //! - Copilot native mode is intentionally exposed as an adapter hook because Copilot's
 //!   official/runtime protocol is JSON-RPC and best handled by a dedicated SDK.
 
+pub mod catalog;
 pub mod cli_auth;
 pub mod client;
 pub mod cost;
@@ -138,7 +145,7 @@ pub mod streaming;
 pub mod types;
 
 pub use client::{Client, HarnessSnapshot};
-pub use cost::{ModelPricing, UsageCost, calculate_cost};
+pub use cost::{ModelPricing, PriceTier, UsageCost, calculate_cost};
 pub use error::{Error, Result};
 pub use provider::{
     AuthProvider, AuthState, AuthStatus, InferenceProvider, LoginAction, LoginOptions, ProviderInfo,

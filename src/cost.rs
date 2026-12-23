@@ -32,6 +32,30 @@ pub struct ModelPricing {
     /// USD per million cache-write tokens. Defaults to [`Self::input`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write: Option<f64>,
+    /// Long-context price tiers, applied once a request grows past a threshold.
+    ///
+    /// Empty for the common case. When present, the highest tier whose threshold
+    /// the billed input tokens exceed replaces the plain rates entirely.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tiers: Vec<PriceTier>,
+}
+
+/// A long-context price tier: these rates replace the base ones above a token
+/// threshold. Mirrors the shape pi's catalog uses (`inputTokensAbove`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriceTier {
+    /// Input tokens (cached and uncached alike) above which this tier applies.
+    pub input_tokens_above: u64,
+    /// USD per million input tokens in this tier.
+    pub input: f64,
+    /// USD per million output tokens in this tier.
+    pub output: f64,
+    /// USD per million cache-read tokens; defaults to this tier's [`Self::input`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<f64>,
+    /// USD per million cache-write tokens; defaults to this tier's [`Self::input`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<f64>,
 }
 
 impl ModelPricing {
@@ -42,6 +66,46 @@ impl ModelPricing {
             output,
             cache_read: None,
             cache_write: None,
+            tiers: Vec::new(),
+        }
+    }
+
+    /// Attach long-context price tiers.
+    pub fn with_tiers(mut self, tiers: Vec<PriceTier>) -> Self {
+        self.tiers = tiers;
+        self
+    }
+
+    /// The rates that apply to a request billing `input_tokens` tokens.
+    ///
+    /// Picks the highest tier strictly below the threshold, matching pi's rule:
+    /// a 200k-token request on a model tiered at 100k pays the 100k rate, and a
+    /// 50k request pays the base rate. Tiers do not stack or blend.
+    fn rates_for(&self, input_tokens: u64) -> Rates {
+        let mut best: Option<&PriceTier> = None;
+        for tier in &self.tiers {
+            if tier.input_tokens_above >= input_tokens {
+                continue;
+            }
+            let better =
+                best.is_none_or(|current| tier.input_tokens_above > current.input_tokens_above);
+            if better {
+                best = Some(tier);
+            }
+        }
+        match best {
+            Some(tier) => Rates {
+                input: tier.input,
+                output: tier.output,
+                cache_read: tier.cache_read.unwrap_or(tier.input),
+                cache_write: tier.cache_write.unwrap_or(tier.input),
+            },
+            None => Rates {
+                input: self.input,
+                output: self.output,
+                cache_read: self.cache_read_rate(),
+                cache_write: self.cache_write_rate(),
+            },
         }
     }
 
@@ -59,6 +123,15 @@ impl ModelPricing {
     fn cache_write_rate(&self) -> f64 {
         self.cache_write.unwrap_or(self.input)
     }
+}
+
+/// The four rates in force for one request, after tier selection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Rates {
+    input: f64,
+    output: f64,
+    cache_read: f64,
+    cache_write: f64,
 }
 
 /// What one chat call cost, in USD, split by billing bucket.
@@ -96,10 +169,14 @@ pub fn calculate_cost(pricing: &ModelPricing, usage: &Usage) -> Option<UsageCost
     if prompt + completion + cache_read + cache_write == 0.0 {
         return None;
     }
-    let input = pricing.input / TOKENS_PER_MILLION * prompt;
-    let output = pricing.output / TOKENS_PER_MILLION * completion;
-    let cache_read = pricing.cache_read_rate() / TOKENS_PER_MILLION * cache_read;
-    let cache_write = pricing.cache_write_rate() / TOKENS_PER_MILLION * cache_write;
+    // Tiers key off total billed input, cached included: a long cached prompt is
+    // still a long prompt for pricing purposes.
+    let billed_input = (prompt + cache_read + cache_write) as u64;
+    let rates = pricing.rates_for(billed_input);
+    let input = rates.input / TOKENS_PER_MILLION * prompt;
+    let output = rates.output / TOKENS_PER_MILLION * completion;
+    let cache_read = rates.cache_read / TOKENS_PER_MILLION * cache_read;
+    let cache_write = rates.cache_write / TOKENS_PER_MILLION * cache_write;
     Some(UsageCost {
         input,
         output,

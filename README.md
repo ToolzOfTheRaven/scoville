@@ -42,7 +42,7 @@ Scoville provides a stable, harness-friendly abstraction:
 - **Browser OAuth (PKCE)** — sign in to Anthropic without the `claude` CLI, or use Copilot's GitHub device flow: Scoville hands you the verification URL to display and completes the token exchange in the background
 - **Honest degradation** — when a provider has to adapt a request (drop `temperature` under extended thinking, clamp a thinking budget, truncate stop sequences), it says so through `ChatResponse::warnings()` instead of quietly doing something different from what was asked
 - **Harness snapshot** — one serializable snapshot containing providers, models, and auth states
-- **Cost estimation** — register per-model price lists (`ModelPricing`, USD per million tokens, optional cache rates) and ask `Client::estimate_cost` what a call cost; cache buckets priced at their real rate, `None` when unpriced
+- **Cost estimation** — a built-in price catalog for the built-in providers (519 models across Anthropic, OpenRouter, Copilot, OpenAI) means `Client::estimate_cost` works with no setup: the response already carries its provider and model. Cache rates and long-context tiers are applied when known, `None` when nothing covers the pair
 - **Auth primitives** — `auth_status`, `login`, `logout` where supported
 - **Provider metadata** — capabilities, auth hints, base URL, display name
 - **Typed errors** — configuration, auth, provider, HTTP, and unsupported-capability errors
@@ -445,20 +445,15 @@ The snapshot includes:
 
 ## Cost estimation
 
-Scoville ships no price catalog — prices move faster than releases. Register a
-price list per (provider, model) pair and Scoville prices every response from
-it. Rates are USD per million tokens; cache rates are optional and fall back
-to the plain input rate.
+`Client::estimate_cost` needs no setup. A response already carries the provider
+and model it came back from, so Scoville resolves the rates itself from a
+built-in catalog covering the providers it implements — Anthropic, OpenRouter,
+GitHub Copilot and OpenAI. Rates are USD per million tokens, including cache
+rates and long-context price tiers where the source publishes them.
 
 ```rust,no_run
-# async fn example(client: &mut scoville::Client) -> scoville::Result<()> {
-use scoville::{ModelPricing, types::{ChatRequest, Message}};
-
-client.register_pricing(
-    "anthropic",
-    "claude-sonnet-4-5",
-    ModelPricing::new(3.0, 15.0).with_cache(0.30, 3.75),
-);
+# async fn example(client: &scoville::Client) -> scoville::Result<()> {
+use scoville::types::{ChatRequest, Message};
 
 let resp = client
     .chat(
@@ -478,12 +473,46 @@ if let Some(cost) = client.estimate_cost(&resp) {
 # Ok(()) }
 ```
 
+Register a price list to override a bundled rate — a negotiated price, a model
+the catalog does not cover, or a local proxy. Registered pricing always wins.
+
+```rust,no_run
+# async fn example(client: &mut scoville::Client) -> scoville::Result<()> {
+use scoville::ModelPricing;
+
+client.register_pricing(
+    "anthropic",
+    "claude-sonnet-4-5",
+    ModelPricing::new(3.0, 15.0).with_cache(0.30, 3.75),
+);
+# Ok(()) }
+```
+
+`Client::resolve_pricing` reports which supplied the rates (`registered` or
+`catalog`), so a UI can be honest about where a number came from.
+
 Responses carry cache buckets when the provider reports them (Anthropic
 `cache_read_input_tokens` / `cache_creation_input_tokens`, OpenAI-compatible
 `prompt_tokens_details.cached_tokens` — split out of `prompt_tokens` so the
-buckets never double-count). Unpriced models or tokenless responses yield
-`None`, never a guessed number. For offline math, `scoville::calculate_cost`
-works on any `ModelPricing` + `Usage` pair.
+buckets never double-count). Models no catalog covers, and tokenless responses,
+yield `None`, never a guessed number. For offline math,
+`scoville::calculate_cost` works on any `ModelPricing` + `Usage` pair.
+
+### Where the prices come from
+
+The catalog is generated, not typed by hand — `scripts/gen_price_catalog.py`
+reads an installed pi harness's provider catalog and writes `src/prices.json`:
+
+```bash
+python3 scripts/gen_price_catalog.py \
+  ~/.pi/agent/install/releases/<version>/node_modules/@earendil-works/pi-ai/dist/providers/data \
+  src/prices.json
+```
+
+Only chat models with a published cost are included; image and classifier
+models are skipped because Scoville does chat calls. Local backends (llama.cpp,
+Ollama, vLLM, …) are deliberately absent — there is no per-token price to
+report, and returning zero would be a lie.
 
 ## Custom Provider / SDK Adapter
 

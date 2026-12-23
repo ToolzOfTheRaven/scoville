@@ -1,4 +1,5 @@
 use crate::{
+    catalog::{self, PricingSource, ResolvedPricing},
     cost::{ModelPricing, UsageCost, calculate_cost},
     error::{Error, Result},
     provider::{
@@ -81,9 +82,10 @@ impl Client {
 
     /// Register a price list for one (provider, model) pair.
     ///
-    /// Scoville ships no price catalog — prices move faster than releases —
-    /// so the harness supplies them. Registered pairs become priceable via
-    /// [`Self::estimate_cost`]; unregistered pairs honestly yield `None`.
+    /// This overrides the bundled catalog, so a harness can pin a negotiated
+    /// rate or price a local proxy without editing catalog data. Pairs neither
+    /// registered nor covered by [`crate::catalog`] honestly yield `None` from
+    /// [`Self::estimate_cost`].
     pub fn register_pricing(
         &mut self,
         provider: impl Into<String>,
@@ -177,12 +179,41 @@ impl Client {
             .await
     }
 
-    /// Estimated cost of a chat response in USD, if pricing is registered
-    /// for its (provider, model) pair and the response reports tokens.
+    /// Estimated cost of a chat response in USD, if pricing is known for its
+    /// (provider, model) pair and the response reports tokens.
     /// `None` otherwise — never a guessed number.
+    ///
+    /// The caller does not name a model: the response already carries the
+    /// provider and model it came back from, so resolution is automatic.
+    /// Registered pricing wins, then the bundled catalog. See
+    /// [`Self::resolve_pricing`] to ask which supplied the rates.
     pub fn estimate_cost(&self, response: &ChatResponse) -> Option<UsageCost> {
-        let pricing = self.pricing.get(&response.provider)?.get(&response.model)?;
-        calculate_cost(pricing, &response.usage)
+        let pricing = self
+            .resolve_pricing(&response.provider, &response.model)?
+            .pricing;
+        calculate_cost(&pricing, &response.usage)
+    }
+
+    /// Resolve pricing for a (provider, model) pair without costing anything.
+    ///
+    /// Registered pricing takes precedence over the catalog. `None` when neither
+    /// knows the pair — scoville never invents a price for an unknown model.
+    pub fn resolve_pricing(&self, provider: &str, model: &str) -> Option<ResolvedPricing> {
+        // No `?` here: an unregistered provider must still reach the catalog.
+        let registered = self
+            .pricing
+            .get(provider)
+            .and_then(|models| models.get(model));
+        if let Some(pricing) = registered {
+            return Some(ResolvedPricing {
+                pricing: pricing.clone(),
+                source: PricingSource::Registered,
+            });
+        }
+        catalog::lookup(provider, model).map(|pricing| ResolvedPricing {
+            pricing,
+            source: PricingSource::Catalog,
+        })
     }
 
     /// Query auth status for a provider that supports it.
@@ -313,6 +344,50 @@ mod tests {
             ..priced
         };
         assert_eq!(client.estimate_cost(&unpriced), None);
+    }
+
+    #[test]
+    fn catalog_prices_a_response_without_any_registration() {
+        let client = Client::new();
+        let response = ChatResponse {
+            provider: "anthropic".into(),
+            model: "claude-haiku-4-5".into(),
+            message: Message::assistant("ok"),
+            finish_reason: Some(FinishReason::Stop),
+            usage: Usage {
+                prompt_tokens: Some(1_000_000),
+                completion_tokens: Some(0),
+                total_tokens: Some(1_000_000),
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+            },
+            raw: None,
+        };
+        let resolved = client
+            .resolve_pricing("anthropic", "claude-haiku-4-5")
+            .expect("catalog pricing");
+        assert_eq!(resolved.source, PricingSource::Catalog);
+
+        let cost = client.estimate_cost(&response).expect("cost");
+        assert!((cost.total - 1.0).abs() < 1e-12, "got {}", cost.total);
+    }
+
+    #[test]
+    fn registered_pricing_overrides_the_catalog() {
+        let mut client = Client::new();
+        client.register_pricing("anthropic", "claude-haiku-4-5", ModelPricing::new(7.0, 7.0));
+        let resolved = client
+            .resolve_pricing("anthropic", "claude-haiku-4-5")
+            .expect("registered pricing");
+        assert_eq!(resolved.source, PricingSource::Registered);
+        assert_eq!(resolved.pricing.input, 7.0);
+    }
+
+    #[test]
+    fn unpriced_local_provider_still_costs_nothing() {
+        let client = Client::new();
+        // Local backends have no catalog entry: honesty over a convenient zero.
+        assert_eq!(client.resolve_pricing("ollama", "llama3"), None);
     }
 }
 
