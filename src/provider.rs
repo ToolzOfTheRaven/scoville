@@ -145,6 +145,7 @@ impl AuthStatus {
 ///
 /// Providers declare their keys as struct fields so a typo is a compile error
 /// rather than a diagnostic that silently never appears.
+#[cfg(feature = "native-providers")]
 pub(crate) fn details_map(details: &impl Serialize) -> BTreeMap<String, serde_json::Value> {
     match serde_json::to_value(details) {
         Ok(serde_json::Value::Object(map)) => map.into_iter().collect(),
@@ -156,6 +157,7 @@ pub(crate) fn details_map(details: &impl Serialize) -> BTreeMap<String, serde_js
 }
 
 /// A login flow that failed in the background, after `login()` had returned.
+#[cfg(feature = "native-providers")]
 pub(crate) struct BackgroundLoginError {
     /// Capitalized name of the flow that failed, e.g. `Device` or `Browser`.
     pub flow: &'static str,
@@ -168,6 +170,7 @@ pub(crate) struct BackgroundLoginError {
 /// Providers assemble the state, message, user and diagnostics here so the rule
 /// about failed background logins lives in one place instead of being repeated,
 /// near-verbatim, in every provider's `auth_status`.
+#[cfg(feature = "native-providers")]
 pub(crate) struct AuthCheck {
     state: AuthState,
     message: Option<String>,
@@ -175,6 +178,7 @@ pub(crate) struct AuthCheck {
     details: BTreeMap<String, serde_json::Value>,
 }
 
+#[cfg(feature = "native-providers")]
 impl AuthCheck {
     /// Start a check at `state`, with no message, user or diagnostics yet.
     pub(crate) fn new(state: AuthState) -> Self {
@@ -297,7 +301,7 @@ pub enum LoginAction {
     External { message: String },
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native-providers"))]
 mod tests {
     use super::*;
 
