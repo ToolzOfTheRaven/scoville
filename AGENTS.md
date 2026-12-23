@@ -35,7 +35,8 @@ src/
   types.rs            unified ChatRequest/ChatResponse/Message/StreamEvent/ModelInfo/ThinkingBlock
   provider.rs         traits: InferenceProvider, AuthProvider + ProviderInfo/LoginAction/AuthStatus
   client.rs           Client registry, routing, harness_snapshot, cost resolution
-  cost.rs             ModelPricing/PriceTier/UsageCost + calculate_cost (pure math)
+  cost.rs             ModelPricing/PriceTier/UsageCost + calculate_cost (pure math),
+                      CostGap (why a call went unpriced), CostLedger (session total)
   catalog.rs          built-in price catalog lookup (src/prices.json)
   prices.json         derived data from the pi-ai provider catalog — not hand-tuned
   error.rs            Error enum (thiserror) + Result alias + error_from_response/json_message

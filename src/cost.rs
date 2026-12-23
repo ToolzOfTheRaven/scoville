@@ -1,11 +1,13 @@
 //! Cost estimation for chat calls.
 //!
-//! Scoville ships no price catalog — prices move faster than releases — so
-//! the harness registers [`ModelPricing`] per provider/model and
-//! [`calculate_cost`] turns a [`Usage`] report into a [`UsageCost`] breakdown.
+//! Rates come from two places, in this order: a [`ModelPricing`] the harness
+//! registered for a (provider, model) pair, and the built-in catalog
+//! ([`crate::catalog`]) as the fallback. [`calculate_cost`] turns a [`Usage`]
+//! report plus those rates into a [`UsageCost`] breakdown.
 //!
 //! Honest degradation throughout: no pricing registered or no tokens reported
-//! yields `None`, never an invented number.
+//! yields `None`, never an invented number. [`CostGap`] says which of the two
+//! happened, so a caller can tell an unpriced model from a silent one.
 
 use crate::types::Usage;
 use serde::{Deserialize, Serialize};
@@ -149,9 +151,139 @@ pub struct UsageCost {
     pub total: f64,
 }
 
+impl UsageCost {
+    /// A cost of nothing — the additive identity, and what an empty run sums to.
+    pub const fn zero() -> Self {
+        Self {
+            input: 0.0,
+            output: 0.0,
+            cache_read: 0.0,
+            cache_write: 0.0,
+            total: 0.0,
+        }
+    }
+}
+
 impl fmt::Display for UsageCost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "${:.6}", self.total)
+    }
+}
+
+/// Add two calls' costs, bucket by bucket.
+impl std::ops::Add for UsageCost {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            input: self.input + rhs.input,
+            output: self.output + rhs.output,
+            cache_read: self.cache_read + rhs.cache_read,
+            cache_write: self.cache_write + rhs.cache_write,
+            total: self.total + rhs.total,
+        }
+    }
+}
+
+impl std::ops::AddAssign for UsageCost {
+    fn add_assign(&mut self, rhs: Self) {
+        self.input += rhs.input;
+        self.output += rhs.output;
+        self.cache_read += rhs.cache_read;
+        self.cache_write += rhs.cache_write;
+        self.total += rhs.total;
+    }
+}
+
+impl std::iter::Sum for UsageCost {
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(Self::zero(), |acc, cost| acc + cost)
+    }
+}
+
+impl<'a> std::iter::Sum<&'a UsageCost> for UsageCost {
+    fn sum<I: Iterator<Item = &'a UsageCost>>(iter: I) -> Self {
+        iter.cloned().sum()
+    }
+}
+
+/// Why a chat call produced no cost estimate.
+///
+/// `estimate_cost` collapses two very different situations into `None`: a model
+/// nobody priced, and a model priced but silent about its tokens. A caller
+/// reporting spend wants to know which — one is a catalog gap to file, the other
+/// is a provider quirk on this response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CostGap {
+    /// Neither registered pricing nor the bundled catalog covers this pair.
+    UnpricedModel {
+        /// Provider id as reported on the response.
+        provider: String,
+        /// Model id as reported on the response.
+        model: String,
+    },
+    /// Pricing is known, but the response reported no billable tokens.
+    NoTokensReported,
+}
+
+impl fmt::Display for CostGap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnpricedModel { provider, model } => {
+                write!(f, "no price registered for {provider}/{model}")
+            }
+            Self::NoTokensReported => write!(f, "the response reported no billable tokens"),
+        }
+    }
+}
+
+/// Running spend across several calls.
+///
+/// [`Client::estimate_cost`](crate::Client::estimate_cost) prices one call. A
+/// harness that wants "what did this session cost" also has to know how many
+/// calls it could *not* price: a total that quietly skips half the session is
+/// worse than no total, so the unpriced count lives beside the sum.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CostLedger {
+    total: f64,
+    priced_calls: usize,
+    unpriced_calls: usize,
+}
+
+impl CostLedger {
+    /// Fold one `estimate_cost` result in, priced or not.
+    pub fn record(&mut self, cost: Option<UsageCost>) -> &mut Self {
+        match cost {
+            Some(cost) => {
+                self.total += cost.total;
+                self.priced_calls += 1;
+            }
+            None => self.unpriced_calls += 1,
+        }
+        self
+    }
+
+    /// Total USD spent, over the calls that could be priced.
+    pub fn total(&self) -> f64 {
+        self.total
+    }
+
+    /// Calls that produced a number.
+    pub fn priced_calls(&self) -> usize {
+        self.priced_calls
+    }
+
+    /// Calls that produced no number, and so are missing from [`Self::total`].
+    pub fn unpriced_calls(&self) -> usize {
+        self.unpriced_calls
+    }
+
+    /// Fold another ledger in — e.g. one accumulated on another thread.
+    pub fn merge(&mut self, other: &CostLedger) -> &mut Self {
+        self.total += other.total;
+        self.priced_calls += other.priced_calls;
+        self.unpriced_calls += other.unpriced_calls;
+        self
     }
 }
 
@@ -288,5 +420,148 @@ mod tests {
             total: 0.001234,
         };
         assert_eq!(cost.to_string(), "$0.001234");
+    }
+
+    fn tier(threshold: u64, input: f64, output: f64) -> PriceTier {
+        PriceTier {
+            input_tokens_above: threshold,
+            input,
+            output,
+            cache_read: None,
+            cache_write: None,
+        }
+    }
+
+    #[test]
+    fn a_request_past_the_threshold_pays_the_tier_rate() {
+        let pricing = ModelPricing::new(3.0, 15.0).with_tiers(vec![tier(100_000, 6.0, 24.0)]);
+        let cost = calculate_cost(&pricing, &usage(200_000, 1_000)).expect("cost");
+        assert_approx(cost.input, 1.2);
+        assert_approx(cost.output, 0.024);
+    }
+
+    #[test]
+    fn a_request_at_or_below_the_threshold_pays_the_base_rate() {
+        let pricing = ModelPricing::new(3.0, 15.0).with_tiers(vec![tier(100_000, 6.0, 24.0)]);
+        // Exactly on the threshold is still the base rate: a tier applies only
+        // above it, never at it.
+        let at = calculate_cost(&pricing, &usage(100_000, 0)).expect("cost");
+        assert_approx(at.input, 0.3);
+        let below = calculate_cost(&pricing, &usage(50_000, 0)).expect("cost");
+        assert_approx(below.input, 0.15);
+    }
+
+    #[test]
+    fn the_highest_applicable_tier_wins_whatever_order_tiers_are_listed() {
+        // Listed coarsest-first on purpose: picking the first match would bill
+        // the 100k request at the 500k rate.
+        let pricing = ModelPricing::new(1.0, 2.0)
+            .with_tiers(vec![tier(500_000, 30.0, 90.0), tier(100_000, 6.0, 18.0)]);
+        let cost = calculate_cost(&pricing, &usage(200_000, 0)).expect("cost");
+        assert_approx(cost.input, 1.2);
+    }
+
+    #[test]
+    fn cached_tokens_count_toward_the_tier_threshold() {
+        // A long cached prompt is still a long prompt for pricing: 150k cached
+        // plus 1k fresh trips a 100k tier even though fresh input alone would not.
+        let pricing = ModelPricing::new(3.0, 15.0).with_tiers(vec![tier(100_000, 6.0, 24.0)]);
+        let mut reported = usage(1_000, 0);
+        reported.cache_read_tokens = Some(150_000);
+        let cost = calculate_cost(&pricing, &reported).expect("cost");
+        assert_approx(cost.input, 0.006);
+        assert_approx(cost.cache_read, 0.9);
+    }
+
+    #[test]
+    fn a_tier_prices_its_cache_buckets_at_its_own_input_rate() {
+        // No cache rates on the tier: cached tokens cost the tier's input rate,
+        // not the base one and not nothing.
+        let pricing = ModelPricing::new(3.0, 15.0).with_tiers(vec![tier(100_000, 6.0, 24.0)]);
+        let mut reported = usage(0, 0);
+        reported.cache_write_tokens = Some(200_000);
+        let cost = calculate_cost(&pricing, &reported).expect("cost");
+        assert_approx(cost.cache_write, 1.2);
+    }
+
+    #[test]
+    fn costs_add_bucket_by_bucket() {
+        let pricing = ModelPricing::new(3.0, 15.0);
+        let cost = |prompt: u32, completion: u32| {
+            calculate_cost(&pricing, &usage(prompt, completion)).expect("cost")
+        };
+
+        let total = cost(1_000, 0) + cost(0, 1_000);
+        assert_approx(total.input, 0.003);
+        assert_approx(total.output, 0.015);
+        assert_approx(total.total, 0.018);
+
+        let mut running = cost(1_000, 0);
+        running += cost(0, 1_000);
+        assert_approx(running.total, 0.018);
+    }
+
+    #[test]
+    fn summing_costs_starts_from_nothing() {
+        assert_eq!(
+            Vec::<UsageCost>::new().into_iter().sum::<UsageCost>(),
+            UsageCost::zero()
+        );
+
+        let pricing = ModelPricing::new(3.0, 15.0);
+        let costs: Vec<UsageCost> = (0..3)
+            .map(|_| calculate_cost(&pricing, &usage(1_000, 0)).expect("cost"))
+            .collect();
+        assert_approx(costs.iter().sum::<UsageCost>().total, 0.009);
+    }
+
+    #[test]
+    fn a_ledger_counts_the_calls_it_could_not_price() {
+        let pricing = ModelPricing::new(3.0, 15.0);
+        let mut ledger = CostLedger::default();
+        ledger
+            .record(calculate_cost(&pricing, &usage(1_000, 0)))
+            .record(None)
+            .record(calculate_cost(&pricing, &usage(0, 1_000)));
+
+        assert_eq!(ledger.priced_calls(), 2);
+        assert_eq!(ledger.unpriced_calls(), 1);
+        assert_approx(ledger.total(), 0.003 + 0.015);
+    }
+
+    #[test]
+    fn ledgers_merge_without_losing_the_unpriced_count() {
+        let mut a = CostLedger::default();
+        a.record(Some(UsageCost {
+            input: 0.5,
+            output: 0.0,
+            cache_read: 0.0,
+            cache_write: 0.0,
+            total: 0.5,
+        }));
+
+        let mut b = CostLedger::default();
+        b.record(None);
+        a.merge(&b);
+
+        assert_eq!(a.priced_calls(), 1);
+        assert_eq!(a.unpriced_calls(), 1);
+        assert_approx(a.total(), 0.5);
+    }
+
+    #[test]
+    fn a_cost_gap_names_what_is_missing() {
+        let unpriced = CostGap::UnpricedModel {
+            provider: "ollama".into(),
+            model: "llama3".into(),
+        };
+        assert_eq!(
+            unpriced.to_string(),
+            "no price registered for ollama/llama3"
+        );
+        assert_eq!(
+            CostGap::NoTokensReported.to_string(),
+            "the response reported no billable tokens"
+        );
     }
 }

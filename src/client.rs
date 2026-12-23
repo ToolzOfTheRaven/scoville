@@ -1,6 +1,6 @@
 use crate::{
     catalog::{self, PricingSource, ResolvedPricing},
-    cost::{ModelPricing, UsageCost, calculate_cost},
+    cost::{CostGap, ModelPricing, UsageCost, calculate_cost},
     error::{Error, Result},
     provider::{
         AuthProvider, AuthStatus, InferenceProvider, LoginAction, LoginOptions, ProviderInfo,
@@ -187,11 +187,31 @@ impl Client {
     /// provider and model it came back from, so resolution is automatic.
     /// Registered pricing wins, then the bundled catalog. See
     /// [`Self::resolve_pricing`] to ask which supplied the rates.
+    ///
+    /// When this returns `None`, [`Self::cost_gap`] says why.
     pub fn estimate_cost(&self, response: &ChatResponse) -> Option<UsageCost> {
         let pricing = self
             .resolve_pricing(&response.provider, &response.model)?
             .pricing;
         calculate_cost(&pricing, &response.usage)
+    }
+
+    /// Why [`Self::estimate_cost`] returned `None`, or `None` when it did not.
+    ///
+    /// The two ways a call goes unpriced want different responses: an
+    /// [`CostGap::UnpricedModel`] is a catalog gap worth filing, while a
+    /// [`CostGap::NoTokensReported`] is this provider staying quiet about tokens
+    /// on this response. Collapsing both into `None` hides which one you have.
+    pub fn cost_gap(&self, response: &ChatResponse) -> Option<CostGap> {
+        let Some(pricing) = self.resolve_pricing(&response.provider, &response.model) else {
+            return Some(CostGap::UnpricedModel {
+                provider: response.provider.clone(),
+                model: response.model.clone(),
+            });
+        };
+        calculate_cost(&pricing.pricing, &response.usage)
+            .is_none()
+            .then_some(CostGap::NoTokensReported)
     }
 
     /// Resolve pricing for a (provider, model) pair without costing anything.
@@ -370,6 +390,41 @@ mod tests {
 
         let cost = client.estimate_cost(&response).expect("cost");
         assert!((cost.total - 1.0).abs() < 1e-12, "got {}", cost.total);
+    }
+
+    /// The two ways a call goes unpriced are different problems: a catalog gap
+    /// versus a provider that stayed quiet about tokens. `cost_gap` must tell
+    /// them apart instead of collapsing both into `None`.
+    #[test]
+    fn cost_gap_distinguishes_an_unpriced_model_from_silent_tokens() {
+        let client = Client::new();
+        let mut response = ChatResponse {
+            provider: "anthropic".into(),
+            model: "claude-haiku-4-5".into(),
+            message: Message::assistant("ok"),
+            finish_reason: Some(FinishReason::Stop),
+            usage: Usage::default(),
+            raw: None,
+        };
+
+        // Priced model, no tokens: nothing to multiply, and it says so.
+        assert_eq!(client.cost_gap(&response), Some(CostGap::NoTokensReported));
+
+        // Same silent response, model nobody prices: a catalog gap.
+        response.model = "not-in-the-catalog".into();
+        assert_eq!(
+            client.cost_gap(&response),
+            Some(CostGap::UnpricedModel {
+                provider: "anthropic".into(),
+                model: "not-in-the-catalog".into(),
+            })
+        );
+
+        // Tokens arrive: no gap at all.
+        response.model = "claude-haiku-4-5".into();
+        response.usage.prompt_tokens = Some(1_000);
+        assert_eq!(client.cost_gap(&response), None);
+        assert!(client.estimate_cost(&response).is_some());
     }
 
     #[test]

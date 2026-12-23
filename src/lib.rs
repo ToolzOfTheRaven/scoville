@@ -58,7 +58,11 @@
 //! buckets when the provider reports them (Anthropic's
 //! `cache_read_input_tokens`, OpenAI's `prompt_tokens_details.cached_tokens`),
 //! so cached tokens are priced at their real rate, not the full input rate.
-//! Unpriced models or tokenless responses honestly yield `None`.
+//! Unpriced models or tokenless responses honestly yield `None`, and
+//! [`Client::cost_gap`] says which of the two happened.
+//!
+//! Streamed calls carry tokens too: streaming requests opt into the server's
+//! final `usage` chunk, so a stream prices like any other response.
 //!
 //! ```no_run
 //! # async fn demo(client: &mut scoville::Client) -> scoville::Result<()> {
@@ -79,6 +83,27 @@
 //!     println!("this call cost {cost}");
 //! }
 //! # Ok(()) }
+//! ```
+//!
+//! A session keeps a running total with [`CostLedger`], which records the calls
+//! it could *not* price next to the sum — a total that quietly skips half a
+//! session is worse than no total.
+//!
+//! ```no_run
+//! # async fn total(client: &scoville::Client) -> String {
+//! use scoville::{CostLedger, types::{ChatRequest, Message}};
+//! let mut ledger = CostLedger::default();
+//! for model in ["claude-sonnet-4-5", "claude-haiku-4-5"] {
+//!     let resp = client
+//!         .chat(
+//!             Some("anthropic"),
+//!             ChatRequest::new(vec![Message::user("Hello")]).model(model),
+//!         )
+//!         .await;
+//!     ledger.record(resp.ok().and_then(|r| client.estimate_cost(&r)));
+//! }
+//! format!("{} spent, {} calls unpriced", ledger.total(), ledger.unpriced_calls())
+//! # }
 //! ```
 //!
 //! ## Quick start
@@ -145,7 +170,7 @@ pub mod streaming;
 pub mod types;
 
 pub use client::{Client, HarnessSnapshot};
-pub use cost::{ModelPricing, PriceTier, UsageCost, calculate_cost};
+pub use cost::{CostGap, CostLedger, ModelPricing, PriceTier, UsageCost, calculate_cost};
 pub use error::{Error, Result};
 pub use provider::{
     AuthProvider, AuthState, AuthStatus, InferenceProvider, LoginAction, LoginOptions, ProviderInfo,
