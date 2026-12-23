@@ -141,6 +141,109 @@ impl AuthStatus {
     }
 }
 
+/// Serialize typed auth diagnostics into the map [`AuthStatus::details`] carries.
+///
+/// Providers declare their keys as struct fields so a typo is a compile error
+/// rather than a diagnostic that silently never appears.
+pub(crate) fn details_map(details: &impl Serialize) -> BTreeMap<String, serde_json::Value> {
+    match serde_json::to_value(details) {
+        Ok(serde_json::Value::Object(map)) => map.into_iter().collect(),
+        // A struct of strings and bools cannot serialize to anything else. If it
+        // ever does, keep the status usable rather than failing the whole check
+        // over diagnostics.
+        _ => BTreeMap::new(),
+    }
+}
+
+/// A login flow that failed in the background, after `login()` had returned.
+pub(crate) struct BackgroundLoginError {
+    /// Capitalized name of the flow that failed, e.g. `Device` or `Browser`.
+    pub flow: &'static str,
+    /// What went wrong.
+    pub message: String,
+}
+
+/// An auth decision on its way to becoming an [`AuthStatus`].
+///
+/// Providers assemble the state, message, user and diagnostics here so the rule
+/// about failed background logins lives in one place instead of being repeated,
+/// near-verbatim, in every provider's `auth_status`.
+pub(crate) struct AuthCheck {
+    state: AuthState,
+    message: Option<String>,
+    user: Option<String>,
+    details: BTreeMap<String, serde_json::Value>,
+}
+
+impl AuthCheck {
+    /// Start a check at `state`, with no message, user or diagnostics yet.
+    pub(crate) fn new(state: AuthState) -> Self {
+        Self {
+            state,
+            message: None,
+            user: None,
+            details: BTreeMap::new(),
+        }
+    }
+
+    /// Explain the state in words a harness can show the user.
+    pub(crate) fn with_message(mut self, message: impl Into<String>) -> Self {
+        self.message = Some(message.into());
+        self
+    }
+
+    /// Attach the account label the provider reported, if any.
+    pub(crate) fn with_user(mut self, user: Option<String>) -> Self {
+        self.user = user;
+        self
+    }
+
+    /// Attach the diagnostics built for this provider.
+    pub(crate) fn with_details(mut self, details: BTreeMap<String, serde_json::Value>) -> Self {
+        self.details = details;
+        self
+    }
+
+    /// Package the check, folding in a failed background login if there is one.
+    ///
+    /// The failure always lands in `details`. It also rewrites the message when
+    /// the human is not logged in, because in that case the failure is the thing
+    /// they need to know — not a footnote. When they *are* logged in the state
+    /// stands and the failure stays diagnostics-only.
+    pub(crate) fn finish(
+        self,
+        provider: &str,
+        login_error: Option<BackgroundLoginError>,
+    ) -> AuthStatus {
+        let Self {
+            state,
+            mut message,
+            user,
+            mut details,
+        } = self;
+        if let Some(error) = login_error {
+            details.insert("login_error".to_owned(), serde_json::json!(error.message));
+            if state != AuthState::LoggedIn {
+                message = Some(match message {
+                    Some(existing) => format!(
+                        "{existing} (last {} login failed: {})",
+                        error.flow.to_lowercase(),
+                        error.message
+                    ),
+                    None => format!("{} login failed: {}", error.flow, error.message),
+                });
+            }
+        }
+        AuthStatus {
+            provider: provider.to_owned(),
+            state,
+            user,
+            message,
+            details,
+        }
+    }
+}
+
 /// Whether a provider has usable credentials.
 ///
 /// The variants split on *who is at fault*, which is what a harness needs in
@@ -192,4 +295,82 @@ pub enum LoginAction {
     },
     /// Provider opened/handled auth externally.
     External { message: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn login_error(flow: &'static str, message: &str) -> BackgroundLoginError {
+        BackgroundLoginError {
+            flow,
+            message: message.to_owned(),
+        }
+    }
+
+    #[test]
+    fn finish_packages_the_check_unchanged_without_a_login_error() {
+        let status = AuthCheck::new(AuthState::LoggedIn)
+            .with_message("key configured")
+            .with_user(Some("mike".to_owned()))
+            .finish("anthropic", None);
+        assert_eq!(status.provider, "anthropic");
+        assert_eq!(status.state, AuthState::LoggedIn);
+        assert_eq!(status.message.as_deref(), Some("key configured"));
+        assert_eq!(status.user.as_deref(), Some("mike"));
+        assert!(status.details.is_empty());
+    }
+
+    #[test]
+    fn a_failed_login_becomes_the_message_when_not_logged_in() {
+        let status = AuthCheck::new(AuthState::LoggedOut)
+            .finish("anthropic", Some(login_error("Browser", "timeout")));
+        assert_eq!(
+            status.message.as_deref(),
+            Some("Browser login failed: timeout")
+        );
+        assert_eq!(
+            status.details.get("login_error"),
+            Some(&serde_json::json!("timeout"))
+        );
+    }
+
+    #[test]
+    fn a_failed_login_is_appended_to_an_existing_message() {
+        let status = AuthCheck::new(AuthState::Unknown)
+            .with_message("CLI found")
+            .finish("copilot", Some(login_error("Device", "expired")));
+        assert_eq!(
+            status.message.as_deref(),
+            Some("CLI found (last device login failed: expired)")
+        );
+    }
+
+    #[test]
+    fn a_failed_login_leaves_the_message_alone_when_logged_in() {
+        let status = AuthCheck::new(AuthState::LoggedIn)
+            .with_message("key configured")
+            .finish("anthropic", Some(login_error("Browser", "timeout")));
+        assert_eq!(status.message.as_deref(), Some("key configured"));
+        assert_eq!(
+            status.details.get("login_error"),
+            Some(&serde_json::json!("timeout"))
+        );
+    }
+
+    #[test]
+    fn details_map_omits_unset_fields_and_keeps_set_ones() {
+        #[derive(Default, Serialize)]
+        struct Details {
+            set: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            unset: Option<String>,
+        }
+        let map = details_map(&Details {
+            set: true,
+            ..Default::default()
+        });
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get("set"), Some(&serde_json::json!(true)));
+    }
 }

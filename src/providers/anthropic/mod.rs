@@ -11,8 +11,8 @@ use crate::{
     },
     error::{Error, Result},
     provider::{
-        AuthProvider, AuthState, AuthStatus, InferenceProvider, LoginAction, LoginOptions,
-        ProviderInfo,
+        AuthCheck, AuthProvider, AuthState, AuthStatus, BackgroundLoginError, InferenceProvider,
+        LoginAction, LoginOptions, ProviderInfo, details_map,
     },
     types::{ChatRequest, ChatResponse, ModelInfo},
 };
@@ -998,112 +998,98 @@ impl InferenceProvider for AnthropicProvider {
     }
 }
 
-#[async_trait]
-impl AuthProvider for AnthropicProvider {
-    async fn auth_status(&self) -> Result<AuthStatus> {
-        let mut details = BTreeMap::new();
-        let cli = find_executable(
-            self.config.cli_path.clone(),
-            Some("CLAUDE_CLI_PATH"),
-            &["claude"],
-        );
-        details.insert("cli_available".to_owned(), serde_json::json!(cli.is_some()));
+/// Diagnostics Anthropic reports alongside its auth state.
+///
+/// `login_error` is deliberately absent: [`AuthCheck::finish`] owns that key so
+/// it is written in exactly one place.
+#[derive(Default, Serialize)]
+struct AuthDetails {
+    cli_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_method: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credential_source: Option<String>,
+}
 
-        let (state, message, user) = if self
+impl AnthropicProvider {
+    /// Decide the auth state from whichever credential source is present, in the
+    /// order the provider itself prefers: an explicit key, then a gateway token,
+    /// then Claude subscription OAuth.
+    async fn credential_check(&self, details: &mut AuthDetails) -> AuthCheck {
+        if self
             .config
             .api_key
             .as_ref()
             .is_some_and(|k| !k.trim().is_empty())
         {
-            details.insert("auth_method".to_owned(), serde_json::json!("api_key"));
-            (
-                AuthState::LoggedIn,
-                Some("ANTHROPIC_API_KEY is configured".to_owned()),
-                None,
-            )
-        } else if env_var("ANTHROPIC_AUTH_TOKEN").is_some() {
-            details.insert("auth_method".to_owned(), serde_json::json!("gateway_token"));
-            details.insert(
-                "credential_source".to_owned(),
-                serde_json::json!("ANTHROPIC_AUTH_TOKEN"),
-            );
-            (
-                AuthState::LoggedIn,
-                Some("ANTHROPIC_AUTH_TOKEN is configured".to_owned()),
-                None,
-            )
-        } else {
-            let cred = match self.resolve_auth() {
-                Ok(AnthropicAuth::OAuth(cred)) => Some(cred),
-                _ => None,
-            };
-            let cred = match cred {
-                Some(cred) if !cred.is_expired() => Some(cred),
-                _ => self.discover_credential().await,
-            };
-            match cred {
-                Some(cred) if !cred.is_expired() => {
-                    details.insert("auth_method".to_owned(), serde_json::json!("oauth"));
-                    details.insert(
-                        "credential_source".to_owned(),
-                        serde_json::json!(cred.source.clone()),
-                    );
-                    self.set_runtime_credential(Some(cred.clone()));
-                    (
-                        AuthState::LoggedIn,
-                        Some(format!("Claude subscription OAuth credentials imported from {}", cred.source)),
-                        cred.user,
-                    )
-                }
-                Some(cred) => {
-                    details.insert("auth_method".to_owned(), serde_json::json!("oauth"));
-                    details.insert(
-                        "credential_source".to_owned(),
-                        serde_json::json!(cred.source.clone()),
-                    );
-                    (
-                        AuthState::Expired,
-                        Some(format!(
-                            "Claude Code OAuth credentials from {} expired; run `claude auth login` or call client.login(\"anthropic\", LoginOptions {{ interactive: true, .. }})",
-                            cred.source
-                        )),
-                        cred.user,
-                    )
-                }
-                None => (
-                    AuthState::LoggedOut,
-                    Some("No Anthropic credentials. Set ANTHROPIC_API_KEY or sign in via `claude auth login` / client.login(\"anthropic\", LoginOptions { interactive: true, .. })".to_owned()),
-                    None,
-                ),
-            }
-        };
-
-        // A background browser login can fail long after `login()` returned a
-        // DeviceCode action. Surface that failure instead of dropping it.
-        if let Some(error) = self.last_login_error() {
-            details.insert("login_error".to_owned(), serde_json::json!(error));
-            if state != AuthState::LoggedIn {
-                let message = message.map_or_else(
-                    || format!("Browser login failed: {error}"),
-                    |m| format!("{m} (last browser login failed: {error})"),
-                );
-                return Ok(AuthStatus {
-                    provider: "anthropic".to_owned(),
-                    state,
-                    user,
-                    message: Some(message),
-                    details,
-                });
-            }
+            details.auth_method = Some("api_key");
+            return AuthCheck::new(AuthState::LoggedIn)
+                .with_message("ANTHROPIC_API_KEY is configured");
         }
+        if env_var("ANTHROPIC_AUTH_TOKEN").is_some() {
+            details.auth_method = Some("gateway_token");
+            details.credential_source = Some("ANTHROPIC_AUTH_TOKEN".to_owned());
+            return AuthCheck::new(AuthState::LoggedIn)
+                .with_message("ANTHROPIC_AUTH_TOKEN is configured");
+        }
+        self.oauth_check(details).await
+    }
 
-        Ok(AuthStatus {
-            provider: "anthropic".to_owned(),
-            state,
-            user,
-            message,
-            details,
-        })
+    /// Claude subscription OAuth: a cached credential while it is still valid,
+    /// otherwise a fresh discovery from the CLI.
+    async fn oauth_check(&self, details: &mut AuthDetails) -> AuthCheck {
+        let cred = match self.resolve_auth() {
+            Ok(AnthropicAuth::OAuth(cred)) if !cred.is_expired() => Some(cred),
+            _ => self.discover_credential().await,
+        };
+        let Some(cred) = cred else {
+            return AuthCheck::new(AuthState::LoggedOut).with_message(
+                "No Anthropic credentials. Set ANTHROPIC_API_KEY or sign in via `claude auth login` / client.login(\"anthropic\", LoginOptions { interactive: true, .. })",
+            );
+        };
+        details.auth_method = Some("oauth");
+        details.credential_source = Some(cred.source.clone());
+        if cred.is_expired() {
+            return AuthCheck::new(AuthState::Expired)
+                .with_message(format!(
+                    "Claude Code OAuth credentials from {} expired; run `claude auth login` or call client.login(\"anthropic\", LoginOptions {{ interactive: true, .. }})",
+                    cred.source
+                ))
+                .with_user(cred.user);
+        }
+        self.set_runtime_credential(Some(cred.clone()));
+        AuthCheck::new(AuthState::LoggedIn)
+            .with_message(format!(
+                "Claude subscription OAuth credentials imported from {}",
+                cred.source
+            ))
+            .with_user(cred.user)
+    }
+}
+
+#[async_trait]
+impl AuthProvider for AnthropicProvider {
+    async fn auth_status(&self) -> Result<AuthStatus> {
+        let cli = find_executable(
+            self.config.cli_path.clone(),
+            Some("CLAUDE_CLI_PATH"),
+            &["claude"],
+        );
+        let mut details = AuthDetails {
+            cli_available: cli.is_some(),
+            ..Default::default()
+        };
+        let check = self
+            .credential_check(&mut details)
+            .await
+            .with_details(details_map(&details));
+        Ok(check.finish(
+            "anthropic",
+            self.last_login_error().map(|message| BackgroundLoginError {
+                flow: "Browser",
+                message,
+            }),
+        ))
     }
 
     async fn login(&self, options: LoginOptions) -> Result<LoginAction> {

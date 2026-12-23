@@ -9,8 +9,8 @@ use crate::{
     },
     error::{Error, Result},
     provider::{
-        AuthProvider, AuthState, AuthStatus, InferenceProvider, LoginAction, LoginOptions,
-        ProviderInfo,
+        AuthCheck, AuthProvider, AuthState, AuthStatus, BackgroundLoginError, InferenceProvider,
+        LoginAction, LoginOptions, ProviderInfo, details_map,
     },
     providers::openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider},
     types::{ChatRequest, ChatResponse, ModelInfo, rebrand_response},
@@ -597,129 +597,119 @@ impl InferenceProvider for CopilotProvider {
     }
 }
 
+impl CopilotProvider {
+    /// Decide the auth state for the configured mode, recording what the check
+    /// found in `details` on the way.
+    async fn mode_check(&self, details: &mut AuthDetails) -> AuthCheck {
+        match &self.config.mode {
+            CopilotMode::OpenAiCompatible(cfg) => self.proxy_check(cfg, details),
+            CopilotMode::External => self.external_check(details),
+            CopilotMode::Cli => self.cli_check(details).await,
+        }
+    }
+
+    /// The proxy mode only knows whether its API key is set.
+    fn proxy_check(&self, cfg: &OpenAiCompatibleConfig, details: &mut AuthDetails) -> AuthCheck {
+        details.mode = Some("openai_compatible_proxy");
+        if cfg.api_key.is_some() {
+            AuthCheck::new(AuthState::LoggedIn).with_message("Copilot proxy API key is configured")
+        } else {
+            AuthCheck::new(AuthState::Unknown)
+                .with_message("Copilot proxy configured but no API key set")
+        }
+    }
+
+    /// External mode leaves credentials to an adapter Scoville does not own.
+    fn external_check(&self, details: &mut AuthDetails) -> AuthCheck {
+        details.mode = Some("external");
+        if self.cli_available() {
+            AuthCheck::new(AuthState::Unknown).with_message(
+                "Copilot CLI found. Use CopilotConfig::default() for CLI-driven login, or wire a native adapter with register_copilot_adapter(...).",
+            )
+        } else {
+            AuthCheck::new(AuthState::LoggedOut)
+                .with_message("Copilot CLI not found in PATH and no proxy configured.")
+        }
+    }
+
+    /// CLI mode imports a GitHub token, then exchanges it for a Copilot session.
+    async fn cli_check(&self, details: &mut AuthDetails) -> AuthCheck {
+        details.mode = Some("cli");
+        details.default_model = Some(
+            self.config
+                .default_model
+                .clone()
+                .unwrap_or_else(|| DEFAULT_COPILOT_MODEL.to_owned()),
+        );
+        let Some(gh) = self.discover_github_token().await else {
+            return AuthCheck::new(AuthState::LoggedOut).with_message(
+                "GitHub Copilot CLI is not signed in. Run `copilot login` (or call client.login(\"copilot\", LoginOptions { interactive: true, .. })) to import credentials.",
+            );
+        };
+        details.credential_source = Some(gh.source.clone());
+        match self.copilot_credential().await {
+            Ok(_) => AuthCheck::new(AuthState::LoggedIn)
+                .with_message(format!(
+                    "GitHub Copilot credentials from {} imported and exchanged for a Copilot session token",
+                    gh.source
+                ))
+                .with_user(gh.user),
+            Err(err) => AuthCheck::new(AuthState::Unknown)
+                .with_message(format!(
+                    "GitHub token found in {} but Copilot token exchange failed: {err}",
+                    gh.source
+                ))
+                .with_user(gh.user),
+        }
+    }
+}
+
+/// Diagnostics Copilot reports alongside its auth state.
+///
+/// `login_error` is deliberately absent: [`AuthCheck::finish`] owns that key so
+/// it is written in exactly one place.
+#[derive(Default, Serialize)]
+struct AuthDetails {
+    cli_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cli_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_adapter_available: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credential_source: Option<String>,
+}
+
 #[async_trait]
 impl AuthProvider for CopilotProvider {
     async fn auth_status(&self) -> Result<AuthStatus> {
-        let mut details = BTreeMap::new();
-        details.insert(
-            "cli_available".to_owned(),
-            serde_json::json!(self.cli_available()),
-        );
+        let mut details = AuthDetails {
+            cli_available: self.cli_available(),
+            ..Default::default()
+        };
         #[cfg(feature = "copilot")]
         {
             let cli =
                 crate::providers::copilot_native::copilot_cli_version(self.config.cli_path.clone())
                     .await;
-            details.insert("cli_version".to_owned(), serde_json::json!(cli.version));
-            details.insert(
-                "native_adapter_available".to_owned(),
-                serde_json::json!(true),
-            );
+            details.cli_version = cli.version;
+            details.native_adapter_available = Some(true);
         }
 
-        let (state, message, user) = match &self.config.mode {
-            CopilotMode::OpenAiCompatible(cfg) => {
-                details.insert(
-                    "mode".to_owned(),
-                    serde_json::json!("openai_compatible_proxy"),
-                );
-                if cfg.api_key.is_some() {
-                    (
-                        AuthState::LoggedIn,
-                        Some("Copilot proxy API key is configured".to_owned()),
-                        None,
-                    )
-                } else {
-                    (
-                        AuthState::Unknown,
-                        Some("Copilot proxy configured but no API key set".to_owned()),
-                        None,
-                    )
-                }
-            }
-            CopilotMode::External => {
-                details.insert("mode".to_owned(), serde_json::json!("external"));
-                if self.cli_available() {
-                    (AuthState::Unknown, Some("Copilot CLI found. Use CopilotConfig::default() for CLI-driven login, or wire a native adapter with register_copilot_adapter(...).".to_owned()), None)
-                } else {
-                    (
-                        AuthState::LoggedOut,
-                        Some("Copilot CLI not found in PATH and no proxy configured.".to_owned()),
-                        None,
-                    )
-                }
-            }
-            CopilotMode::Cli => {
-                details.insert("mode".to_owned(), serde_json::json!("cli"));
-                details.insert(
-                    "default_model".to_owned(),
-                    serde_json::json!(
-                        self.config
-                            .default_model
-                            .clone()
-                            .unwrap_or_else(|| DEFAULT_COPILOT_MODEL.to_owned())
-                    ),
-                );
-                match self.discover_github_token().await {
-                    Some(gh) => {
-                        details.insert(
-                            "credential_source".to_owned(),
-                            serde_json::json!(gh.source.clone()),
-                        );
-                        match self.copilot_credential().await {
-                            Ok(_) => (
-                                AuthState::LoggedIn,
-                                Some(format!(
-                                    "GitHub Copilot credentials from {} imported and exchanged for a Copilot session token",
-                                    gh.source
-                                )),
-                                gh.user,
-                            ),
-                            Err(err) => (
-                                AuthState::Unknown,
-                                Some(format!(
-                                    "GitHub token found in {} but Copilot token exchange failed: {err}",
-                                    gh.source
-                                )),
-                                gh.user,
-                            ),
-                        }
-                    }
-                    None => (
-                        AuthState::LoggedOut,
-                        Some("GitHub Copilot CLI is not signed in. Run `copilot login` (or call client.login(\"copilot\", LoginOptions { interactive: true, .. })) to import credentials.".to_owned()),
-                        None,
-                    ),
-                }
-            }
-        };
-
-        // A background device/CLI login that failed must not vanish into the
-        // spawned task: surface it next to the state the human is actually in.
-        if let Some(error) = self.last_login_error() {
-            details.insert("login_error".to_owned(), serde_json::json!(error));
-            if state != AuthState::LoggedIn {
-                let message = message.map_or_else(
-                    || format!("Device login failed: {error}"),
-                    |existing| format!("{existing} (last device login failed: {error})"),
-                );
-                return Ok(AuthStatus {
-                    provider: "copilot".to_owned(),
-                    state,
-                    user,
-                    message: Some(message),
-                    details,
-                });
-            }
-        }
-
-        Ok(AuthStatus {
-            provider: "copilot".to_owned(),
-            state,
-            user,
-            message,
-            details,
-        })
+        let check = self
+            .mode_check(&mut details)
+            .await
+            .with_details(details_map(&details));
+        Ok(check.finish(
+            "copilot",
+            self.last_login_error().map(|message| BackgroundLoginError {
+                flow: "Device",
+                message,
+            }),
+        ))
     }
 
     async fn login(&self, options: LoginOptions) -> Result<LoginAction> {
