@@ -56,7 +56,7 @@ Scoville provides a stable, harness-friendly abstraction:
 
 ## Installation
 
-Add Scoville to your `Cargo.toml`:
+Available on [crates.io](https://crates.io/crates/scoville). Add Scoville to your `Cargo.toml`:
 
 ```toml
 [dependencies]
