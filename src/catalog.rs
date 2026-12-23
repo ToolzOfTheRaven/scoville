@@ -1,8 +1,8 @@
 //! Built-in price catalog for the providers scoville implements.
 //!
 //! The numbers are generated from the pi harness's provider catalog by
-//! `scripts/gen_price_catalog.py`; see [`PRICE_CATALOG_SOURCE`]. Nothing here is
-//! typed by hand, so prices track a catalog that someone else maintains.
+//! `scripts/gen_price_catalog.py`. Nothing here is typed by hand, so prices
+//! track a catalog that someone else maintains.
 //!
 //! The point of this module is that callers do not have to name a model to get a
 //! cost. [`Client::estimate_cost`](crate::Client::estimate_cost) already holds a
