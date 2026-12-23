@@ -4,6 +4,7 @@
 //! [`OpenAiCompatibleProvider`], so local backends work seamlessly with the
 //! unified [`crate::Client`] chat/streaming API.
 
+use crate::redact::redacted_debug;
 use crate::{
     Error, Result,
     providers::{OpenAiCompatibleConfig, OpenAiCompatibleProvider},
@@ -111,17 +112,13 @@ fn default_probe_timeout_ms() -> u64 {
     DEFAULT_PROBE_TIMEOUT_MS
 }
 
-impl std::fmt::Debug for LocalProfile {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LocalProfile")
-            .field("backend", &self.backend)
-            .field("base_url", &self.base_url)
-            .field("default_model", &self.default_model)
-            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
-            .field("probe_timeout_ms", &self.probe_timeout_ms)
-            .finish()
-    }
-}
+redacted_debug!(LocalProfile {
+    backend,
+    base_url,
+    default_model,
+    api_key = optional,
+    probe_timeout_ms,
+});
 
 impl LocalProfile {
     /// Create a profile with the backend's default localhost URL.
@@ -212,7 +209,7 @@ impl LocalProfile {
             "healthy".to_owned()
         } else {
             let text = body.trim();
-            let preview: String = text.chars().take(200).collect();
+            let preview = crate::error::truncate_str(text, 200);
             if preview.is_empty() {
                 format!("HTTP {status_code}")
             } else {

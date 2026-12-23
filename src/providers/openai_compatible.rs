@@ -1,3 +1,5 @@
+use super::http;
+use crate::redact::redacted_debug;
 use crate::{
     error::{Error, Result},
     provider::{
@@ -10,7 +12,7 @@ use crate::{
     },
 };
 use async_trait::async_trait;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{AUTHORIZATION, HeaderMap};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use url::Url;
@@ -50,21 +52,17 @@ pub struct OpenAiCompatibleConfig {
     pub max_redirects: Option<usize>,
 }
 
-impl std::fmt::Debug for OpenAiCompatibleConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OpenAiCompatibleConfig")
-            .field("id", &self.id)
-            .field("display_name", &self.display_name)
-            .field("base_url", &self.base_url)
-            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
-            .field("default_model", &self.default_model)
-            .field("extra_headers", &"<redacted>")
-            .field("auth_hint", &self.auth_hint)
-            .field("skip_model_listing", &self.skip_model_listing)
-            .field("max_redirects", &self.max_redirects)
-            .finish()
-    }
-}
+redacted_debug!(OpenAiCompatibleConfig {
+    id,
+    display_name,
+    base_url,
+    api_key = optional,
+    default_model,
+    extra_headers = always,
+    auth_hint,
+    skip_model_listing,
+    max_redirects,
+});
 
 impl OpenAiCompatibleConfig {
     pub fn new(
@@ -149,16 +147,7 @@ pub struct OpenAiCompatibleProvider {
 
 impl OpenAiCompatibleProvider {
     pub fn new(config: OpenAiCompatibleConfig) -> Result<Self> {
-        let mut builder = reqwest::Client::builder()
-            .user_agent("scoville/0.1")
-            // Bound the connect phase. Without it an unreachable host hangs on
-            // TCP SYN for the OS default (minutes), and the caller's own
-            // deadline is the only thing that would ever notice.
-            .connect_timeout(std::time::Duration::from_secs(10));
-        if let Some(max) = config.max_redirects {
-            builder = builder.redirect(reqwest::redirect::Policy::limited(max));
-        }
-        let http = builder.build()?;
+        let http = http::http_client(config.max_redirects)?;
         Ok(Self { config, http })
     }
 
@@ -167,36 +156,15 @@ impl OpenAiCompatibleProvider {
     }
 
     fn endpoint(&self, path: &str) -> Result<Url> {
-        let base = self.config.base_url.trim_end_matches('/');
-        let path = if path.starts_with('/') {
-            path
-        } else {
-            &format!("/{path}")
-        };
-        // Avoid double `/v1` when base already includes `/v1` and path also starts with `/v1`.
-        let full = if base.ends_with("/v1") && path.starts_with("/v1/") {
-            format!("{}{}", &base[..base.len() - 3], path)
-        } else {
-            format!("{base}{path}")
-        };
-        Ok(Url::parse(&full)?)
+        http::join_url(&self.config.base_url, path)
     }
 
     fn headers(&self) -> Result<HeaderMap> {
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let mut headers = http::json_headers();
         if let Some(key) = &self.config.api_key {
-            let value = HeaderValue::from_str(&format!("Bearer {}", key))
-                .map_err(|e| Error::Config(format!("invalid api key header: {e}")))?;
-            headers.insert(AUTHORIZATION, value);
+            headers.insert(AUTHORIZATION, http::bearer(key)?);
         }
-        for (k, v) in &self.config.extra_headers {
-            let name = HeaderName::from_bytes(k.as_bytes())
-                .map_err(|e| Error::Config(format!("invalid header name '{k}': {e}")))?;
-            let value = HeaderValue::from_str(v)
-                .map_err(|e| Error::Config(format!("invalid header value for '{k}': {e}")))?;
-            headers.insert(name, value);
-        }
+        http::apply_extra_headers(&mut headers, &self.config.extra_headers)?;
         Ok(headers)
     }
 
@@ -274,37 +242,25 @@ impl OpenAiCompatibleProvider {
         body: serde_json::Value,
     ) -> Result<crate::streaming::EventStream> {
         let url = self.endpoint("/v1/chat/completions")?;
-        let mut headers = self.headers()?;
-        headers.insert(
-            reqwest::header::ACCEPT,
-            reqwest::header::HeaderValue::from_static("text/event-stream"),
-        );
-
-        let resp = self
-            .http
-            .post(url)
-            .headers(headers)
-            .json(&body)
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(error_from_response(&self.config.id, resp).await);
-        }
-
+        let headers = self.headers()?;
         let provider = self.config.id.clone();
         let fallback_model = self.config.default_model.clone();
-        let events = crate::streaming::sse_events(resp.bytes_stream());
+        let events = http::post_sse(
+            &self.http,
+            url,
+            headers,
+            &body,
+            &self.config.id,
+            openai_error_message,
+        )
+        .await?;
 
         Ok(Box::pin(async_stream::try_stream! {
             use futures_util::StreamExt;
-            let mut events = Box::pin(events);
-            let mut text = String::new();
-            let mut reasoning_text = String::new();
-            let mut tool_calls: Vec<crate::types::ToolCall> = Vec::new();
+            let mut events = events;
+            let mut acc = crate::streaming::StreamAccumulator::default();
+            acc.model = fallback_model;
             let mut usage = Usage::default();
-            let mut finish_reason = None;
-            let mut model = fallback_model.unwrap_or_else(|| "unknown".to_owned());
-            let mut last_raw: Option<serde_json::Value> = None;
 
             while let Some(event) = events.next().await {
                 let event = event?;
@@ -322,18 +278,14 @@ impl OpenAiCompatibleProvider {
                     }
                 };
                 if let Some(err) = chunk.get("error") {
-                    let message = err
-                        .get("message")
-                        .and_then(|m| m.as_str())
-                        .or_else(|| err.as_str())
-                        .map(str::to_owned)
+                    let message = crate::error::json_message(&chunk, &["error"])
                         .unwrap_or_else(|| err.to_string());
                     yield crate::types::StreamEvent::Error { message };
                     return;
                 }
-                last_raw = Some(chunk.clone());
+                acc.raw = Some(chunk.clone());
                 if let Some(m) = chunk.get("model").and_then(|v| v.as_str()) {
-                    model = m.to_owned();
+                    acc.model = Some(m.to_owned());
                 }
                 if let Some(u) = chunk.get("usage") {
                     usage = parse_usage(Some(u));
@@ -348,14 +300,14 @@ impl OpenAiCompatibleProvider {
                         if let Some(reasoning) = reasoning_field(delta)
                             && !reasoning.is_empty()
                         {
-                            reasoning_text.push_str(reasoning);
+                            acc.push_reasoning(reasoning);
                             yield crate::types::StreamEvent::ReasoningDelta {
                                 delta: reasoning.to_owned(),
                             };
                         }
                         if let Some(content) = delta.get("content").and_then(|v| v.as_str())
                             && !content.is_empty() {
-                                text.push_str(content);
+                                acc.push_text(content);
                                 yield crate::types::StreamEvent::TextDelta {
                                     delta: content.to_owned(),
                                 };
@@ -376,27 +328,7 @@ impl OpenAiCompatibleProvider {
                                     .unwrap_or("")
                                     .to_owned();
 
-                                if let (Some(id), Some(name)) = (&id, &name) {
-                                    if tool_calls.len() <= index {
-                                        tool_calls.resize_with(index + 1, || crate::types::ToolCall {
-                                            id: String::new(),
-                                            name: String::new(),
-                                            arguments: String::new(),
-                                        });
-                                    }
-                                    tool_calls[index].id = id.clone();
-                                    tool_calls[index].name = name.clone();
-                                }
-                                if !arguments_delta.is_empty() {
-                                    if tool_calls.len() <= index {
-                                        tool_calls.resize_with(index + 1, || crate::types::ToolCall {
-                                            id: String::new(),
-                                            name: String::new(),
-                                            arguments: String::new(),
-                                        });
-                                    }
-                                    tool_calls[index].arguments.push_str(&arguments_delta);
-                                }
+                                acc.push_tool_call(index, id.as_deref(), name.as_deref(), &arguments_delta);
                                 yield crate::types::StreamEvent::ToolCallDelta {
                                     index,
                                     id,
@@ -407,25 +339,13 @@ impl OpenAiCompatibleProvider {
                         }
                     }
                     if let Some(reason) = choice.get("finish_reason").and_then(|v| v.as_str()) {
-                        finish_reason = Some(parse_finish_reason(reason));
+                        acc.finish_reason = Some(parse_finish_reason(reason));
                     }
                 }
             }
 
-            let mut message = Message::assistant(text);
-            message.tool_calls = tool_calls;
-            if !reasoning_text.is_empty() {
-                message.reasoning = Some(reasoning_text);
-            }
             yield crate::types::StreamEvent::Done {
-                response: ChatResponse {
-                    provider: provider.clone(),
-                    model,
-                    message,
-                    finish_reason,
-                    usage,
-                    raw: last_raw,
-                },
+                response: acc.finish(&provider, usage),
             };
         }))
     }
@@ -500,16 +420,7 @@ impl InferenceProvider for OpenAiCompatibleProvider {
                 .config
                 .default_model
                 .clone()
-                .map(|id| {
-                    vec![ModelInfo {
-                        id,
-                        display_name: None,
-                        context_window: None,
-                        capabilities: vec![],
-                        owned_by: None,
-                        raw: None,
-                    }]
-                })
+                .map(|id| vec![ModelInfo::fallback(&id, None)])
                 .unwrap_or_default());
         }
         let url = self.endpoint("/v1/models")?;
@@ -524,20 +435,7 @@ impl InferenceProvider for OpenAiCompatibleProvider {
             .cloned()
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|m| {
-                let id = m.get("id").and_then(|v| v.as_str())?.to_owned();
-                Some(ModelInfo {
-                    display_name: Some(id.clone()),
-                    owned_by: m
-                        .get("owned_by")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_owned()),
-                    id,
-                    context_window: None,
-                    capabilities: vec![],
-                    raw: Some(m),
-                })
-            })
+            .filter_map(ModelInfo::from_list_entry)
             .collect();
         Ok(models)
     }
@@ -656,16 +554,10 @@ fn tool_choice_to_openai(tc: &crate::types::ToolChoice) -> serde_json::Value {
 
 pub use crate::error::MAX_ERROR_BODY_BYTES;
 
-/// Extract a human-readable message from an OpenAI-shaped error body.
+/// OpenAI-compatible error bodies carry the diagnosis under `error`; a miss
+/// or a blank falls through to the raw-body dump in `error_from_response`.
 fn openai_error_message(raw: &serde_json::Value) -> Option<String> {
-    raw.get("error")
-        .and_then(|e| {
-            e.get("message")
-                .and_then(|m| m.as_str())
-                .or_else(|| e.as_str())
-        })
-        .map(str::to_owned)
-        .or_else(|| Some(raw.to_string()))
+    crate::error::json_message(raw, &["error"])
 }
 
 async fn error_from_response(provider: &str, resp: reqwest::Response) -> Error {

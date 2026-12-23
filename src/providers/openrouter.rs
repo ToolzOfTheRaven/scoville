@@ -1,3 +1,4 @@
+use crate::redact::redacted_debug;
 use crate::{
     error::{Error, Result},
     provider::{
@@ -5,7 +6,7 @@ use crate::{
         ProviderInfo,
     },
     providers::openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider},
-    types::{ChatRequest, ChatResponse, ModelInfo},
+    types::{ChatRequest, ChatResponse, ModelInfo, rebrand_event, rebrand_response},
 };
 use async_trait::async_trait;
 #[cfg(feature = "streaming")]
@@ -30,22 +31,15 @@ pub struct OpenRouterConfig {
     pub auth_hint: Option<String>,
 }
 
-impl std::fmt::Debug for OpenRouterConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OpenRouterConfig")
-            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
-            .field(
-                "management_key",
-                &self.management_key.as_ref().map(|_| "<redacted>"),
-            )
-            .field("base_url", &self.base_url)
-            .field("default_model", &self.default_model)
-            .field("http_referer", &self.http_referer)
-            .field("x_title", &self.x_title)
-            .field("auth_hint", &self.auth_hint)
-            .finish()
-    }
-}
+redacted_debug!(OpenRouterConfig {
+    api_key = optional,
+    management_key = optional,
+    base_url,
+    default_model,
+    http_referer,
+    x_title,
+    auth_hint,
+});
 
 impl Default for OpenRouterConfig {
     fn default() -> Self {
@@ -157,7 +151,7 @@ impl InferenceProvider for OpenRouterProvider {
             ));
         }
         let mut resp = self.inner.chat(request).await?;
-        resp.provider = "openrouter".to_owned();
+        rebrand_response(&mut resp, "openrouter");
         Ok(resp)
     }
 
@@ -170,12 +164,9 @@ impl InferenceProvider for OpenRouterProvider {
         }
         let stream = self.inner.chat_stream(request).await?;
         Ok(Box::pin(stream.map(|event| {
-            event.map(|event| match event {
-                crate::types::StreamEvent::Done { mut response } => {
-                    response.provider = "openrouter".to_owned();
-                    crate::types::StreamEvent::Done { response }
-                }
-                other => other,
+            event.map(|mut event| {
+                rebrand_event(&mut event, "openrouter");
+                event
             })
         })))
     }

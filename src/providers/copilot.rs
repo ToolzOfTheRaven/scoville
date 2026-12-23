@@ -1,8 +1,9 @@
+use super::http;
 use crate::{
     cli_auth::{
-        CliCredential, CliLoginSettings, env_var, find_executable, first_string_in_map,
-        first_string_in_objects, home_dir, read_json_file, run_cli_command, run_cli_stdout,
-        wait_for_credentials,
+        CliCredential, CliLoginOutcome, CliLoginSettings, CliSpawn, env_var, find_executable,
+        first_string_in_map, first_string_in_objects, home_dir, keychain_secret, probe_secret,
+        read_json_file, run_cli_command, run_cli_login, spawn_login_task,
     },
     error::{Error, Result},
     provider::{
@@ -10,7 +11,7 @@ use crate::{
         ProviderInfo,
     },
     providers::openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider},
-    types::{ChatRequest, ChatResponse, ModelInfo},
+    types::{ChatRequest, ChatResponse, ModelInfo, rebrand_event, rebrand_response},
 };
 use async_trait::async_trait;
 #[cfg(feature = "streaming")]
@@ -166,13 +167,14 @@ pub struct CopilotProvider {
     inner: Option<OpenAiCompatibleProvider>,
     http: reqwest::Client,
     runtime: Arc<RwLock<CopilotRuntime>>,
+    /// Last background login failure, surfaced by `auth_status` instead of
+    /// vanishing into the spawned task.
+    login_error: Arc<RwLock<Option<String>>>,
 }
 
 impl CopilotProvider {
     pub fn new(config: CopilotConfig) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .user_agent("scoville/0.1")
-            .build()?;
+        let http = http::http_client(None)?;
         let inner = match &config.mode {
             CopilotMode::OpenAiCompatible(cfg) => Some(OpenAiCompatibleProvider::new(cfg.clone())?),
             CopilotMode::Cli | CopilotMode::External => None,
@@ -182,6 +184,7 @@ impl CopilotProvider {
             inner,
             http,
             runtime: Arc::new(RwLock::new(CopilotRuntime::default())),
+            login_error: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -191,6 +194,16 @@ impl CopilotProvider {
 
     pub fn config(&self) -> &CopilotConfig {
         &self.config
+    }
+
+    fn last_login_error(&self) -> Option<String> {
+        self.login_error.read().ok().and_then(|guard| guard.clone())
+    }
+
+    fn clear_login_error(&self) {
+        if let Ok(mut guard) = self.login_error.write() {
+            *guard = None;
+        }
     }
 
     fn external_error() -> Error {
@@ -252,7 +265,7 @@ impl CopilotProvider {
         if let Some(token) = self.keychain_github_token().await {
             return Some(token);
         }
-        run_cli_stdout("gh", &["auth", "token"], Duration::from_secs(2))
+        probe_secret("gh", &["auth", "token"])
             .await
             .map(|token| CliCredential::new(token, "gh auth token"))
     }
@@ -306,28 +319,19 @@ impl CopilotProvider {
     }
 
     async fn keychain_github_token(&self) -> Option<CliCredential> {
-        #[cfg(target_os = "macos")]
-        if let Some(blob) = run_cli_stdout(
-            "security",
-            &["find-generic-password", "-s", "copilot-cli", "-w"],
-            Duration::from_secs(2),
-        )
-        .await
-        {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&blob) {
-                if let Some(token) = Self::github_token_from_copilot_config(&value) {
-                    return Some(CliCredential::new(token, "macOS Keychain"));
-                }
+        // Off macOS there is no `security` binary, so the probe degrades to
+        // `None` and the Linux secret-tool branch below takes over.
+        if let Some(blob) = keychain_secret("copilot-cli").await {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&blob)
+                && let Some(token) = Self::github_token_from_copilot_config(&value)
+            {
+                return Some(CliCredential::new(token, "macOS Keychain"));
             }
             return Some(CliCredential::new(blob, "macOS Keychain"));
         }
         #[cfg(target_os = "linux")]
-        if let Some(token) = run_cli_stdout(
-            "secret-tool",
-            &["lookup", "service", "copilot-cli"],
-            Duration::from_secs(2),
-        )
-        .await
+        if let Some(token) =
+            probe_secret("secret-tool", &["lookup", "service", "copilot-cli"]).await
         {
             return Some(CliCredential::new(token, "secret-tool"));
         }
@@ -342,14 +346,11 @@ impl CopilotProvider {
     /// body, and parsing it eagerly turned every 401 into an opaque "error
     /// decoding response body" that hid the real status.
     async fn exchange_copilot_token(&self, gh: &CliCredential) -> Result<CliCredential> {
-        let url = format!(
-            "{}/copilot_internal/v2/token",
-            self.config.github_api_url.trim_end_matches('/')
-        );
+        let url = http::join_url(&self.config.github_api_url, "/copilot_internal/v2/token")?;
         let resp = self
             .http
             .get(url)
-            .header("Authorization", format!("Bearer {}", gh.token))
+            .header("Authorization", http::bearer(&gh.token)?)
             .header("Accept", "application/json")
             .header("User-Agent", COPILOT_USER_AGENT)
             .header("Editor-Version", COPILOT_EDITOR_VERSION)
@@ -544,7 +545,7 @@ impl InferenceProvider for CopilotProvider {
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
         if let Some(inner) = &self.inner {
             let mut resp = inner.chat(request).await?;
-            resp.provider = "copilot".to_owned();
+            rebrand_response(&mut resp, "copilot");
             return Ok(resp);
         }
         match &self.config.mode {
@@ -554,7 +555,7 @@ impl InferenceProvider for CopilotProvider {
                     .await?
                     .chat(request)
                     .await?;
-                resp.provider = "copilot".to_owned();
+                rebrand_response(&mut resp, "copilot");
                 Ok(resp)
             }
             CopilotMode::OpenAiCompatible(_) | CopilotMode::External => Err(Self::external_error()),
@@ -572,12 +573,9 @@ impl InferenceProvider for CopilotProvider {
         };
         let stream = inner.chat_stream(request).await?;
         Ok(Box::pin(stream.map(|event| {
-            event.map(|event| match event {
-                crate::types::StreamEvent::Done { mut response } => {
-                    response.provider = "copilot".to_owned();
-                    crate::types::StreamEvent::Done { response }
-                }
-                other => other,
+            event.map(|mut event| {
+                rebrand_event(&mut event, "copilot");
+                event
             })
         })))
     }
@@ -680,6 +678,25 @@ impl AuthProvider for CopilotProvider {
             }
         };
 
+        // A background device/CLI login that failed must not vanish into the
+        // spawned task: surface it next to the state the human is actually in.
+        if let Some(error) = self.last_login_error() {
+            details.insert("login_error".to_owned(), serde_json::json!(error));
+            if state != AuthState::LoggedIn {
+                let message = message.map_or_else(
+                    || format!("Device login failed: {error}"),
+                    |existing| format!("{existing} (last device login failed: {error})"),
+                );
+                return Ok(AuthStatus {
+                    provider: "copilot".to_owned(),
+                    state,
+                    user,
+                    message: Some(message),
+                    details,
+                });
+            }
+        }
+
         Ok(AuthStatus {
             provider: "copilot".to_owned(),
             state,
@@ -716,6 +733,7 @@ impl AuthProvider for CopilotProvider {
                     device_login(
                         self.http.clone(),
                         self.runtime.clone(),
+                        self.login_error.clone(),
                         self.config.github_api_url.clone(),
                     )
                     .await
@@ -735,6 +753,7 @@ impl AuthProvider for CopilotProvider {
         if let Ok(mut guard) = self.runtime.write() {
             *guard = CopilotRuntime::default();
         }
+        self.clear_login_error();
         if let Some(bin) = find_executable(
             self.config.cli_path.clone(),
             Some("COPILOT_CLI_PATH"),
@@ -761,12 +780,11 @@ impl AuthProvider for CopilotProvider {
 impl CopilotProvider {
     async fn cli_login(&self, options: LoginOptions) -> Result<LoginAction> {
         let settings = CliLoginSettings::from_options(&options, Duration::from_secs(180));
-        let deadline = tokio::time::Instant::now() + settings.login_timeout;
         // No CLI on PATH is not a dead end. A GitHub token from `gh auth token`,
         // the environment or a config file is already enough to exchange for a
         // Copilot session, so only send the user off to install something when
         // there is genuinely no credential to work with.
-        if settings.spawn {
+        let spawn = if settings.spawn {
             if let Some(bin) = find_executable(
                 self.config.cli_path.clone(),
                 Some("COPILOT_CLI_PATH"),
@@ -778,39 +796,29 @@ impl CopilotProvider {
                     args.push(host.clone());
                 }
                 args.extend(settings.extra_args.iter().cloned());
-                let output =
-                    run_cli_command(&bin, &args, settings.interactive, settings.login_timeout)
-                        .await?;
-                if !output.success() {
-                    let suffix = if output.combined().is_empty() {
-                        String::new()
-                    } else {
-                        format!("\n{}", output.combined())
-                    };
-                    return Err(Error::Auth(format!(
-                        "`copilot login` exited with {:?}{suffix}",
-                        output.status
-                    )));
-                }
+                Some(CliSpawn {
+                    binary: bin,
+                    args,
+                    label: "copilot login".to_owned(),
+                })
             } else if self.discover_github_token().await.is_none() {
                 return Ok(LoginAction::Instruction {
                     message: "Install GitHub Copilot CLI (`copilot`), run `copilot login`, then call client.login(\"copilot\", ...) to import credentials. Alternatively set COPILOT_GITHUB_TOKEN / GH_TOKEN.".to_owned(),
                 });
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
 
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Ok(LoginAction::Instruction {
-                message: "CLI login finished but credentials were not found; verify `copilot auth status` and try again.".to_owned(),
-            });
-        }
-        match wait_for_credentials(settings.poll_interval, remaining, || async {
+        match run_cli_login(&settings, spawn, || async {
             self.discover_github_token().await
         })
-        .await
+        .await?
         {
-            Ok(gh) => {
+            CliLoginOutcome::Found(gh) => {
+                self.clear_login_error();
                 let source = gh.source.clone();
                 if let Ok(mut guard) = self.runtime.write() {
                     guard.github_token = Some(gh);
@@ -826,7 +834,10 @@ impl CopilotProvider {
                 };
                 Ok(LoginAction::External { message })
             }
-            Err(_) => Ok(LoginAction::Instruction {
+            CliLoginOutcome::Expired => Ok(LoginAction::Instruction {
+                message: "CLI login finished but credentials were not found; verify `copilot auth status` and try again.".to_owned(),
+            }),
+            CliLoginOutcome::TimedOut => Ok(LoginAction::Instruction {
                 message: "CLI login did not produce credentials before the timeout; check `copilot login --web-flow` or set COPILOT_GITHUB_TOKEN / GH_TOKEN.".to_owned(),
             }),
         }
@@ -835,20 +846,16 @@ impl CopilotProvider {
 
 /// Describe a failed token exchange, preferring GitHub's own message over the raw body.
 fn exchange_error_message(body: &serde_json::Value, text: &str) -> String {
-    for key in ["message", "error", "error_description"] {
-        if let Some(found) = body.get(key).and_then(|v| v.as_str()) {
-            let trimmed = found.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_owned();
+    crate::error::json_message(body, &["message", "error", "error_description"]).unwrap_or_else(
+        || {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                "empty response body".to_owned()
+            } else {
+                crate::error::truncate_str(trimmed, 200)
             }
-        }
-    }
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        "empty response body".to_owned()
-    } else {
-        trimmed.chars().take(200).collect()
-    }
+        },
+    )
 }
 
 /// GitHub's OAuth app id for the Copilot device flow.
@@ -893,9 +900,9 @@ fn device_web_base(github_api_url: &str) -> String {
 
 /// Ask GitHub for a device code the human can type into any browser.
 async fn start_device_flow(http: &reqwest::Client, github_api_url: &str) -> Result<DeviceFlow> {
-    let url = format!("{}/login/device/code", device_web_base(github_api_url));
+    let url = http::join_url(&device_web_base(github_api_url), "/login/device/code")?;
     let resp = http
-        .post(&url)
+        .post(url)
         .header("Accept", "application/json")
         .header("User-Agent", COPILOT_USER_AGENT)
         .form(&[
@@ -948,12 +955,12 @@ async fn poll_device_flow(
     github_api_url: &str,
     device_code: &str,
 ) -> Result<DeviceFlowPoll> {
-    let url = format!(
-        "{}/login/oauth/access_token",
-        device_web_base(github_api_url)
-    );
+    let url = http::join_url(
+        &device_web_base(github_api_url),
+        "/login/oauth/access_token",
+    )?;
     let resp = http
-        .post(&url)
+        .post(url)
         .header("Accept", "application/json")
         .header("User-Agent", COPILOT_USER_AGENT)
         .form(&[
@@ -994,10 +1001,11 @@ async fn poll_device_flow(
 /// The harness has to put the URL and the code on screen *while* the human
 /// types them, so this cannot block on approval: it hands back the codes and
 /// leaves a task behind that drops the token into the runtime whenever it
-/// lands. `auth_status` then reports the real state.
+/// lands. Failures are recorded for `auth_status` to surface, not swallowed.
 async fn device_login(
     http: reqwest::Client,
     runtime: Arc<RwLock<CopilotRuntime>>,
+    login_error: Arc<RwLock<Option<String>>>,
     github_api_url: String,
 ) -> Result<LoginAction> {
     let flow = start_device_flow(&http, &github_api_url).await?;
@@ -1009,28 +1017,38 @@ async fn device_login(
     let interval = flow.interval;
     let budget = flow.expires_in.min(DEVICE_FLOW_TIMEOUT);
 
-    tokio::spawn(async move {
-        let deadline = tokio::time::Instant::now() + budget;
-        let mut wait = interval;
-        loop {
-            if tokio::time::Instant::now() >= deadline {
-                return;
+    spawn_login_task(
+        login_error,
+        move |credential| match runtime.write() {
+            Ok(mut guard) => {
+                guard.github_token = Some(credential);
+                guard.copilot_token = None;
+                None
             }
-            tokio::time::sleep(wait).await;
-            match poll_device_flow(&http, &github_api_url, &device_code).await {
-                Ok(DeviceFlowPoll::Authorized(token)) => {
-                    if let Ok(mut guard) = runtime.write() {
-                        guard.github_token = Some(CliCredential::new(token, "github device flow"));
-                        guard.copilot_token = None;
-                    }
-                    return;
+            Err(_) => Some("failed to store imported credential: state lock poisoned".to_owned()),
+        },
+        move || async move {
+            let deadline = tokio::time::Instant::now() + budget;
+            let mut wait = interval;
+            loop {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(Error::Timeout(
+                        "the device code expired before the sign-in completed".to_owned(),
+                    ));
                 }
-                Ok(DeviceFlowPoll::SlowDown(extra)) => wait += extra,
-                Ok(DeviceFlowPoll::Pending(next)) => wait = next.max(interval),
-                Ok(DeviceFlowPoll::Failed(_)) | Err(_) => return,
+                tokio::time::sleep(wait).await;
+                match poll_device_flow(&http, &github_api_url, &device_code).await {
+                    Ok(DeviceFlowPoll::Authorized(token)) => {
+                        return Ok(CliCredential::new(token, "github device flow"));
+                    }
+                    Ok(DeviceFlowPoll::SlowDown(extra)) => wait += extra,
+                    Ok(DeviceFlowPoll::Pending(next)) => wait = next.max(interval),
+                    Ok(DeviceFlowPoll::Failed(message)) => return Err(Error::Auth(message)),
+                    Err(error) => return Err(error),
+                }
             }
-        }
-    });
+        },
+    );
 
     Ok(LoginAction::DeviceCode {
         message: "Sign in to GitHub Copilot: open the URL and enter the code.".to_owned(),

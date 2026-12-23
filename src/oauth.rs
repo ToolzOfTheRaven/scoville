@@ -17,6 +17,7 @@
 //! verifier: the verifier *is* the state, which is what makes a redirect that
 //! did not originate from this flow fail instead of being accepted.
 
+use crate::redact::redacted_debug;
 use crate::{Error, Result};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
@@ -117,18 +118,11 @@ pub struct OAuthTokens {
     pub expires_at_ms: u64,
 }
 
-impl std::fmt::Debug for OAuthTokens {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OAuthTokens")
-            .field("access_token", &"<redacted>")
-            .field(
-                "refresh_token",
-                &self.refresh_token.as_ref().map(|_| "<redacted>"),
-            )
-            .field("expires_at_ms", &self.expires_at_ms)
-            .finish()
-    }
-}
+redacted_debug!(OAuthTokens {
+    access_token = always,
+    refresh_token = optional,
+    expires_at_ms,
+});
 
 impl OAuthTokens {
     /// Parse a token endpoint response.

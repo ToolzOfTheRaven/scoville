@@ -2,6 +2,7 @@ pub mod anthropic;
 pub mod copilot;
 #[cfg(feature = "copilot")]
 pub mod copilot_native;
+mod http;
 #[cfg(feature = "local")]
 pub mod local;
 pub mod openai_compatible;

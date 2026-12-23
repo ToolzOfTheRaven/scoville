@@ -5,10 +5,12 @@
 //! complete the browser/device-code flow, and then automatically import the
 //! resulting credentials into Scoville's unified chat API.
 
+use crate::redact::redacted_debug;
 use crate::{Error, LoginOptions, Result};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, RwLock},
     time::Duration,
 };
 use tokio::io::{AsyncReadExt, BufReader};
@@ -30,21 +32,14 @@ pub struct CliCredential {
     pub endpoint: Option<String>,
 }
 
-impl std::fmt::Debug for CliCredential {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CliCredential")
-            .field("token", &"<redacted>")
-            .field("source", &self.source)
-            .field("expires_at_ms", &self.expires_at_ms)
-            .field(
-                "refresh_token",
-                &self.refresh_token.as_ref().map(|_| "<redacted>"),
-            )
-            .field("user", &self.user)
-            .field("endpoint", &self.endpoint)
-            .finish()
-    }
-}
+redacted_debug!(CliCredential {
+    token = always,
+    source,
+    expires_at_ms,
+    refresh_token = optional,
+    user,
+    endpoint,
+});
 
 impl CliCredential {
     pub fn new(token: impl Into<String>, source: impl Into<String>) -> Self {
@@ -280,6 +275,23 @@ pub async fn run_cli_stdout(program: &str, args: &[&str], timeout: Duration) -> 
     (!text.is_empty()).then_some(text)
 }
 
+/// Timeout for quick credential probes (keychain lookups, `gh auth token`,
+/// CLI version checks). A probe must never stall credential discovery.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Run a short secret-printing helper and return its trimmed stdout, or
+/// `None` when the command is missing, fails, or prints nothing — honest
+/// degradation: a failed probe simply means "no credential here".
+pub async fn probe_secret(program: &str, args: &[&str]) -> Option<String> {
+    run_cli_stdout(program, args, PROBE_TIMEOUT).await
+}
+
+/// Read a secret from the macOS keychain via `security find-generic-password`.
+/// Returns `None` off macOS (no `security` binary) or when the lookup fails.
+pub async fn keychain_secret(service: &str) -> Option<String> {
+    probe_secret("security", &["find-generic-password", "-s", service, "-w"]).await
+}
+
 /// Poll `check` until credentials become available or `timeout` elapses.
 pub async fn wait_for_credentials<T, F, Fut>(
     interval: Duration,
@@ -303,6 +315,104 @@ where
         }
         tokio::time::sleep(interval.min(deadline - now)).await;
     }
+}
+
+/// Build the error returned when a login CLI command exits non-zero,
+/// appending its combined stdout/stderr when present.
+pub fn cli_command_error(output: &CliOutput, label: &str) -> Error {
+    let suffix = if output.combined().is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", output.combined())
+    };
+    Error::Auth(format!("`{label}` exited with {:?}{suffix}", output.status))
+}
+
+/// A resolved CLI login command: the binary to run, its arguments, and the
+/// human-readable label used when the command fails.
+#[derive(Debug, Clone)]
+pub struct CliSpawn {
+    pub binary: PathBuf,
+    pub args: Vec<String>,
+    pub label: String,
+}
+
+/// Outcome of the wait phase of [`run_cli_login`].
+#[derive(Debug)]
+pub enum CliLoginOutcome<T> {
+    /// `discover` produced a credential before the deadline.
+    Found(T),
+    /// The login deadline had already elapsed when the wait phase began —
+    /// the login command consumed all of it.
+    Expired,
+    /// The wait phase ran its full course with no credential.
+    TimedOut,
+}
+
+/// Run the shared CLI-login choreography: spawn the login command when one
+/// was resolved, then poll `discover` until a credential appears or the
+/// login deadline (measured from when this call starts) passes.
+///
+/// Hard failures of the login command itself (non-zero exit, timeout, IO)
+/// propagate as `Err`; credential absence is reported through
+/// [`CliLoginOutcome`], not as an error.
+pub async fn run_cli_login<T, D, DF>(
+    settings: &CliLoginSettings,
+    spawn: Option<CliSpawn>,
+    discover: D,
+) -> Result<CliLoginOutcome<T>>
+where
+    D: FnMut() -> DF,
+    DF: std::future::Future<Output = Option<T>>,
+{
+    let deadline = tokio::time::Instant::now() + settings.login_timeout;
+    if let Some(spawn) = spawn {
+        let output = run_cli_command(
+            &spawn.binary,
+            &spawn.args,
+            settings.interactive,
+            settings.login_timeout,
+        )
+        .await?;
+        if !output.success() {
+            return Err(cli_command_error(&output, &spawn.label));
+        }
+    }
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Ok(CliLoginOutcome::Expired);
+    }
+    match wait_for_credentials(settings.poll_interval, remaining, discover).await {
+        Ok(value) => Ok(CliLoginOutcome::Found(value)),
+        Err(_) => Ok(CliLoginOutcome::TimedOut),
+    }
+}
+
+/// Spawn a background login task and route its outcome.
+///
+/// Both subscription providers launch browser/device-code flows that outlive
+/// the `login` call itself: the human approves in their browser while the
+/// provider hands back a `LoginAction`. The spawned task must not be where
+/// failures go to die — on success the credential goes to `store`, and on
+/// failure the error text lands in `login_error` so the next `auth_status`
+/// reports it instead of it vanishing.
+pub fn spawn_login_task<S, F, Fut>(login_error: Arc<RwLock<Option<String>>>, store: S, flow: F)
+where
+    S: FnOnce(CliCredential) -> Option<String> + Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<CliCredential>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let error_text = match flow().await {
+            Ok(credential) => store(credential),
+            Err(error) => Some(error.to_string()),
+        };
+        if let Some(message) = error_text
+            && let Ok(mut guard) = login_error.write()
+        {
+            *guard = Some(message);
+        }
+    });
 }
 
 /// Read and parse a UTF-8 JSON file; missing or invalid files return `None`.
@@ -500,6 +610,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn probe_secret_trims_success_and_degrades_to_none() {
+        #[cfg(unix)]
+        {
+            let ok = probe_secret("sh", &["-c", "printf '  gho_example \n'"]).await;
+            assert_eq!(ok.as_deref(), Some("gho_example"));
+            assert_eq!(probe_secret("sh", &["-c", "exit 3"]).await, None);
+        }
+        #[cfg(windows)]
+        {
+            let ok = probe_secret("cmd", &["/c", "echo gho_example"]).await;
+            assert_eq!(ok.as_deref(), Some("gho_example"));
+            assert_eq!(probe_secret("cmd", &["/c", "exit 3"]).await, None);
+        }
+        // A missing binary is not an error, just "no credential here".
+        assert_eq!(
+            probe_secret("scoville-definitely-missing-binary", &[]).await,
+            None
+        );
+    }
+
+    #[tokio::test]
     async fn wait_for_credentials_polls_until_present() {
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = attempts.clone();
@@ -521,6 +652,57 @@ mod tests {
         .expect("credentials");
         assert_eq!(value, "ready");
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn spawn_login_task_routes_successes_and_surfaces_failures() {
+        let login_error = Arc::new(RwLock::new(None));
+
+        // Success: the credential reaches `store` and nothing is recorded.
+        let stored = Arc::new(RwLock::new(None));
+        let store_sink = stored.clone();
+        let check_sink = stored.clone();
+        spawn_login_task(
+            login_error.clone(),
+            move |credential| {
+                if let Ok(mut guard) = store_sink.write() {
+                    *guard = Some(credential.source);
+                }
+                None
+            },
+            || async { Ok(CliCredential::new("tok", "test source")) },
+        );
+        let source = wait_for_credentials(
+            Duration::from_millis(5),
+            Duration::from_secs(5),
+            move || {
+                let check_sink = check_sink.clone();
+                async move { check_sink.read().ok().and_then(|guard| guard.clone()) }
+            },
+        )
+        .await
+        .expect("store ran");
+        assert_eq!(source, "test source");
+        assert!(login_error.read().unwrap().is_none());
+
+        // Failure: the error text lands in `login_error` instead of vanishing.
+        spawn_login_task(
+            login_error.clone(),
+            |_| None,
+            || async { Err(Error::Auth("the device code expired".to_owned())) },
+        );
+        let check_error = login_error.clone();
+        let recorded = wait_for_credentials(
+            Duration::from_millis(5),
+            Duration::from_secs(5),
+            move || {
+                let check_error = check_error.clone();
+                async move { check_error.read().ok().and_then(|guard| guard.clone()) }
+            },
+        )
+        .await
+        .expect("failure recorded");
+        assert!(recorded.contains("the device code expired"));
     }
 
     #[test]

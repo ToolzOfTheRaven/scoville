@@ -109,6 +109,37 @@ fn truncate_at_char_boundary(text: &str, max: usize) -> String {
     format!("{} \u{2026} [truncated]", &text[..end])
 }
 
+/// Extract the first human-readable message from a provider error body.
+///
+/// `keys` are tried in order; a key wins when its value is a string or an
+/// object carrying a non-empty string `message`. Whitespace-only candidates
+/// are skipped, so the caller's own fallback sees `None` instead of a blank.
+#[cfg(feature = "native-providers")]
+pub(crate) fn json_message(raw: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        let Some(value) = raw.get(*key) else {
+            continue;
+        };
+        let found = value
+            .as_str()
+            .or_else(|| value.get("message").and_then(|m| m.as_str()));
+        if let Some(message) = found {
+            let trimmed = message.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Char-safe prefix of `s`, at most `max_chars` characters long — never
+/// panics on multi-byte boundaries the way a byte slice would.
+#[cfg(feature = "native-providers")]
+pub(crate) fn truncate_str(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
 /// Turn a non-success response into an error, reading its body under a cap.
 ///
 /// The status is always carried and the body is always readable: a proxy's HTML
@@ -155,5 +186,39 @@ impl Error {
             status,
             message: message.into(),
         }
+    }
+}
+
+#[cfg(all(test, feature = "native-providers"))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn json_message_prefers_the_first_usable_key() {
+        let nested = json!({"error": {"message": "boom"}});
+        assert_eq!(json_message(&nested, &["error"]).as_deref(), Some("boom"));
+
+        let bare = json!({"error": "boom"});
+        assert_eq!(json_message(&bare, &["error"]).as_deref(), Some("boom"));
+
+        // First non-empty wins across keys; blanks are skipped, not returned.
+        let multi = json!({"message": "", "error_description": "later"});
+        assert_eq!(
+            json_message(&multi, &["message", "error_description"]).as_deref(),
+            Some("later")
+        );
+
+        // Nothing usable: the caller's own fallback takes over.
+        let blank = json!({"error": {"message": "   "}});
+        assert_eq!(json_message(&blank, &["error"]), None);
+        assert_eq!(json_message(&json!({}), &["error"]), None);
+    }
+
+    #[test]
+    fn truncate_str_respects_char_boundaries() {
+        // A byte-slice take here would panic mid-`é`; chars never do.
+        assert_eq!(truncate_str("héllo", 3), "hél");
+        assert_eq!(truncate_str("hi", 5), "hi");
     }
 }

@@ -1,9 +1,11 @@
+use super::http;
 use crate::oauth::{self, CALLBACK_HOST, CALLBACK_PATH, CALLBACK_PORT, OAuthTokens, Pkce};
+use crate::redact::redacted_debug;
 use crate::{
     cli_auth::{
-        CliCredential, CliLoginSettings, env_var, find_executable, home_dir, nested_string,
-        read_json_file, run_cli_command, run_cli_stdout, wait_for_credentials,
-        write_private_json_file,
+        CliCredential, CliLoginOutcome, CliLoginSettings, CliSpawn, env_var, find_executable,
+        home_dir, keychain_secret, nested_string, read_json_file, run_cli_command, run_cli_login,
+        spawn_login_task, write_private_json_file,
     },
     error::{Error, Result},
     provider::{
@@ -16,7 +18,7 @@ use crate::{
     },
 };
 use async_trait::async_trait;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -72,21 +74,17 @@ pub struct AnthropicConfig {
     pub logout_cli: bool,
 }
 
-impl std::fmt::Debug for AnthropicConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AnthropicConfig")
-            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
-            .field("base_url", &self.base_url)
-            .field("default_model", &self.default_model)
-            .field("api_version", &self.api_version)
-            .field("auth_hint", &self.auth_hint)
-            .field("cli_path", &self.cli_path)
-            .field("credentials_path", &self.credentials_path)
-            .field("claude_cli_version", &self.claude_cli_version)
-            .field("logout_cli", &self.logout_cli)
-            .finish()
-    }
-}
+redacted_debug!(AnthropicConfig {
+    api_key = optional,
+    base_url,
+    default_model,
+    api_version,
+    auth_hint,
+    cli_path,
+    credentials_path,
+    claude_cli_version,
+    logout_cli,
+});
 
 impl Default for AnthropicConfig {
     fn default() -> Self {
@@ -172,9 +170,7 @@ impl std::fmt::Debug for AnthropicAuth {
 
 impl AnthropicProvider {
     pub fn new(config: AnthropicConfig) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .user_agent("scoville/0.1")
-            .build()?;
+        let http = http::http_client(None)?;
         Ok(Self {
             config,
             http,
@@ -192,8 +188,7 @@ impl AnthropicProvider {
     }
 
     fn endpoint(&self, path: &str) -> Result<Url> {
-        let base = self.config.base_url.trim_end_matches('/');
-        Ok(Url::parse(&format!("{base}{path}"))?)
+        http::join_url(&self.config.base_url, path)
     }
 
     fn last_login_error(&self) -> Option<String> {
@@ -370,18 +365,9 @@ impl AnthropicProvider {
     }
 
     async fn keychain_credential(&self) -> Option<CliCredential> {
-        let blob = run_cli_stdout(
-            "security",
-            &[
-                "find-generic-password",
-                "-s",
-                "Claude Code-credentials",
-                "-w",
-            ],
-            Duration::from_secs(2),
-        )
-        .await
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())?;
+        let blob = keychain_secret("Claude Code-credentials")
+            .await
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())?;
         Self::parse_claude_credentials(&blob, "macOS Keychain")
     }
 
@@ -471,32 +457,24 @@ impl AnthropicProvider {
         // proves the redirect is ours and the `code_verifier` the token endpoint
         // checks against the challenge.
         let verifier = pkce.verifier.clone();
-        tokio::spawn(async move {
-            let outcome = async {
+        spawn_login_task(
+            login_error,
+            move |credential| match runtime.write() {
+                Ok(mut guard) => {
+                    *guard = Some(credential);
+                    None
+                }
+                Err(_) => {
+                    Some("failed to store imported credential: state lock poisoned".to_owned())
+                }
+            },
+            move || async move {
                 let code = server.wait_for_code(timeout).await?;
                 let tokens =
                     oauth::exchange_code(&http, &code, &verifier, &verifier, &redirect_uri).await?;
-                Ok::<_, Error>(Self::credential_from_tokens(&tokens))
-            }
-            .await;
-            let error_text = match outcome {
-                Ok(cred) => match runtime.write() {
-                    Ok(mut guard) => {
-                        *guard = Some(cred);
-                        None
-                    }
-                    Err(_) => {
-                        Some("failed to store imported credential: state lock poisoned".to_owned())
-                    }
-                },
-                Err(e) => Some(e.to_string()),
-            };
-            if let Some(message) = error_text
-                && let Ok(mut guard) = login_error.write()
-            {
-                *guard = Some(message);
-            }
-        });
+                Ok(Self::credential_from_tokens(&tokens))
+            },
+        );
 
         Ok(LoginAction::DeviceCode {
             message: "Sign in to Anthropic: open the URL and approve the request. \
@@ -525,30 +503,20 @@ impl AnthropicProvider {
     }
 
     fn headers(&self) -> Result<HeaderMap> {
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let mut headers = http::json_headers();
         headers.insert(
             "anthropic-version",
-            HeaderValue::from_str(&self.config.api_version)
-                .map_err(|e| Error::Config(format!("invalid anthropic-version header: {e}")))?,
+            http::header_value("anthropic-version header", &self.config.api_version)?,
         );
         match self.resolve_auth()? {
             AnthropicAuth::ApiKey(key) => {
-                headers.insert(
-                    "x-api-key",
-                    HeaderValue::from_str(&key)
-                        .map_err(|e| Error::Config(format!("invalid Anthropic API key: {e}")))?,
-                );
+                headers.insert("x-api-key", http::header_value("Anthropic API key", &key)?);
             }
             AnthropicAuth::GatewayToken(token) => {
-                let value = HeaderValue::from_str(&format!("Bearer {token}"))
-                    .map_err(|e| Error::Config(format!("invalid auth token header: {e}")))?;
-                headers.insert(AUTHORIZATION, value);
+                headers.insert(AUTHORIZATION, http::bearer(&token)?);
             }
             AnthropicAuth::OAuth(cred) => {
-                let value = HeaderValue::from_str(&format!("Bearer {}", cred.token))
-                    .map_err(|e| Error::Config(format!("invalid OAuth token header: {e}")))?;
-                headers.insert(AUTHORIZATION, value);
+                headers.insert(AUTHORIZATION, http::bearer(&cred.token)?);
                 headers.insert(
                     "anthropic-beta",
                     HeaderValue::from_static(CLAUDE_OAUTH_BETAS),
@@ -658,14 +626,7 @@ impl AnthropicProvider {
             );
         }
         if let Some(tc) = &request.tool_choice {
-            body["tool_choice"] = match tc {
-                crate::types::ToolChoice::Auto => serde_json::json!({"type":"auto"}),
-                crate::types::ToolChoice::None => serde_json::json!({"type":"none"}),
-                crate::types::ToolChoice::Required => serde_json::json!({"type":"any"}),
-                crate::types::ToolChoice::Named(name) => {
-                    serde_json::json!({"type":"tool","name":name})
-                }
-            };
+            body["tool_choice"] = tool_choice_to_anthropic(tc);
         }
         if let Some(obj) = body.as_object_mut() {
             for (k, v) in &request.extra {
@@ -682,44 +643,27 @@ impl AnthropicProvider {
         warnings: Vec<String>,
     ) -> Result<crate::streaming::EventStream> {
         let url = self.endpoint("/v1/messages")?;
-        let mut headers = self.headers()?;
-        headers.insert(
-            reqwest::header::ACCEPT,
-            reqwest::header::HeaderValue::from_static("text/event-stream"),
-        );
-        let resp = self
-            .http
-            .post(url)
-            .headers(headers)
-            .json(&body)
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(crate::error::error_from_response(
-                "anthropic",
-                resp,
-                anthropic_error_message,
-            )
-            .await);
-        }
-
+        let headers = self.headers()?;
         let fallback_model = self.config.default_model.clone();
-        let events = crate::streaming::sse_events(resp.bytes_stream());
+        let events = http::post_sse(
+            &self.http,
+            url,
+            headers,
+            &body,
+            "anthropic",
+            anthropic_error_message,
+        )
+        .await?;
 
         Ok(Box::pin(async_stream::try_stream! {
             use futures_util::StreamExt;
-            use std::collections::BTreeMap;
 
-            let mut events = Box::pin(events);
-            let mut model = Some(fallback_model);
-            let mut text = String::new();
-            let mut reasoning_text = String::new();
+            let mut events = events;
+            let mut acc = crate::streaming::StreamAccumulator::default();
+            acc.model = Some(fallback_model);
             let mut thinking_blocks: Vec<crate::types::ThinkingBlock> = Vec::new();
-            let mut tool_calls: BTreeMap<usize, crate::types::ToolCall> = BTreeMap::new();
             let mut input_tokens: Option<u32> = None;
             let mut output_tokens: Option<u32> = None;
-            let mut finish_reason = None;
-            let mut last_raw: Option<serde_json::Value> = None;
 
             while let Some(event) = events.next().await {
                 let event = event?;
@@ -735,7 +679,7 @@ impl AnthropicProvider {
                         return;
                     }
                 };
-                last_raw = Some(payload.clone());
+                acc.raw = Some(payload.clone());
 
                 let event_type = event
                     .event
@@ -744,9 +688,8 @@ impl AnthropicProvider {
                     .unwrap_or("");
 
                 if event_type == "error" || payload.get("error").is_some() {
-                    let message = error_message(&payload)
-                        .unwrap_or("unknown Anthropic stream error")
-                        .to_owned();
+                    let message = crate::error::json_message(&payload, &["error"])
+                        .unwrap_or_else(|| "unknown Anthropic stream error".to_owned());
                     yield crate::types::StreamEvent::Error { message };
                     return;
                 }
@@ -755,7 +698,7 @@ impl AnthropicProvider {
                     "message_start" => {
                         if let Some(msg) = payload.get("message") {
                             if let Some(m) = msg.get("model").and_then(|v| v.as_str()) {
-                                model = Some(m.to_owned());
+                                acc.model = Some(m.to_owned());
                             }
                             if let Some(u) = msg.get("usage") {
                                 input_tokens = u.get("input_tokens").and_then(|v| v.as_u64()).map(|v| v as u32);
@@ -771,11 +714,7 @@ impl AnthropicProvider {
                                 Some("tool_use") => {
                                     let id = block.get("id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
                                     let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-                                    tool_calls.insert(index, crate::types::ToolCall {
-                                        id: id.clone(),
-                                        name: name.clone(),
-                                        arguments: String::new(),
-                                    });
+                                    acc.push_tool_call(index, Some(&id), Some(&name), "");
                                     yield crate::types::StreamEvent::ToolCallDelta {
                                         index,
                                         id: Some(id),
@@ -787,7 +726,7 @@ impl AnthropicProvider {
                                     let thinking = block.get("thinking").and_then(|v| v.as_str()).unwrap_or("").to_owned();
                                     let signature = block.get("signature").and_then(|v| v.as_str()).map(|s| s.to_owned());
                                     if !thinking.is_empty() {
-                                        reasoning_text.push_str(&thinking);
+                                        acc.push_reasoning(&thinking);
                                     }
                                     thinking_blocks.push(crate::types::ThinkingBlock { text: thinking, signature });
                                 }
@@ -801,7 +740,7 @@ impl AnthropicProvider {
                                 Some("text_delta") => {
                                     if let Some(s) = delta.get("text").and_then(|v| v.as_str())
                                         && !s.is_empty() {
-                                            text.push_str(s);
+                                            acc.push_text(s);
                                             yield crate::types::StreamEvent::TextDelta { delta: s.to_owned() };
                                         }
                                 }
@@ -809,7 +748,7 @@ impl AnthropicProvider {
                                     if let Some(s) = delta.get("thinking").and_then(|v| v.as_str())
                                         && !s.is_empty()
                                     {
-                                        reasoning_text.push_str(s);
+                                        acc.push_reasoning(s);
                                         // also append to current thinking block if any
                                         if let Some(block) = thinking_blocks.last_mut() {
                                             block.text.push_str(s);
@@ -834,15 +773,7 @@ impl AnthropicProvider {
                                     let index = payload.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                                     if let Some(partial) = delta.get("partial_json").and_then(|v| v.as_str())
                                         && !partial.is_empty() {
-                                            tool_calls
-                                                .entry(index)
-                                                .or_insert_with(|| crate::types::ToolCall {
-                                                    id: String::new(),
-                                                    name: String::new(),
-                                                    arguments: String::new(),
-                                                })
-                                                .arguments
-                                                .push_str(partial);
+                                            acc.push_tool_call(index, None, None, partial);
                                             yield crate::types::StreamEvent::ToolCallDelta {
                                                 index,
                                                 id: None,
@@ -858,7 +789,7 @@ impl AnthropicProvider {
                     "message_delta" => {
                         if let Some(d) = payload.get("delta")
                             && let Some(reason) = d.get("stop_reason").and_then(|v| v.as_str()) {
-                                finish_reason = Some(match reason {
+                                acc.finish_reason = Some(match reason {
                                     "end_turn" | "stop_sequence" => crate::types::FinishReason::Stop,
                                     "max_tokens" => crate::types::FinishReason::Length,
                                     "tool_use" => crate::types::FinishReason::ToolCalls,
@@ -884,24 +815,13 @@ impl AnthropicProvider {
                     _ => None,
                 },
             };
-            let mut message = Message::assistant(text);
-            message.tool_calls = tool_calls.into_values().collect();
+            let mut response = acc.finish("anthropic", usage);
             if !thinking_blocks.is_empty() {
-                message.thinking_blocks = thinking_blocks.clone();
-                message.reasoning = crate::types::join_thinking_text(&thinking_blocks);
-            } else if !reasoning_text.is_empty() {
-                message.reasoning = Some(reasoning_text);
+                response.message.reasoning = crate::types::join_thinking_text(&thinking_blocks);
+                response.message.thinking_blocks = thinking_blocks;
             }
             yield crate::types::StreamEvent::Done {
-                response: ChatResponse {
-                    provider: "anthropic".to_owned(),
-                    model: model.unwrap_or_else(|| "unknown".to_owned()),
-                    message,
-                    finish_reason,
-                    usage,
-                    raw: last_raw,
-                }
-                .with_warnings(warnings),
+                response: response.with_warnings(warnings),
             };
         }))
     }
@@ -964,24 +884,13 @@ impl InferenceProvider for AnthropicProvider {
             .cloned()
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|m| {
-                let id = m.get("id").and_then(|v| v.as_str())?.to_owned();
-                Some(ModelInfo {
-                    display_name: m
-                        .get("display_name")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_owned())
-                        .or_else(|| Some(id.clone())),
-                    id,
-                    context_window: None,
-                    capabilities: vec![],
-                    owned_by: None,
-                    raw: Some(m),
-                })
-            })
+            .filter_map(ModelInfo::from_list_entry)
             .collect::<Vec<_>>();
         if models.is_empty() {
-            Ok(vec![default_model_info(&self.config.default_model)])
+            Ok(vec![ModelInfo::fallback(
+                &self.config.default_model,
+                Some("anthropic"),
+            )])
         } else {
             Ok(models)
         }
@@ -1130,9 +1039,8 @@ impl AuthProvider for AnthropicProvider {
 
     async fn login(&self, options: LoginOptions) -> Result<LoginAction> {
         let settings = CliLoginSettings::from_options(&options, Duration::from_secs(180));
-        let deadline = tokio::time::Instant::now() + settings.login_timeout;
 
-        if settings.spawn {
+        let spawn = if settings.spawn {
             let Some(bin) = find_executable(
                 self.config.cli_path.clone(),
                 Some("CLAUDE_CLI_PATH"),
@@ -1151,33 +1059,21 @@ impl AuthProvider for AnthropicProvider {
             };
             let mut args = vec!["auth".to_owned(), "login".to_owned()];
             args.extend(settings.extra_args.iter().cloned());
-            let output =
-                run_cli_command(&bin, &args, settings.interactive, settings.login_timeout).await?;
-            if !output.success() {
-                let suffix = if output.combined().is_empty() {
-                    String::new()
-                } else {
-                    format!("\n{}", output.combined())
-                };
-                return Err(Error::Auth(format!(
-                    "`claude auth login` exited with {:?}{suffix}",
-                    output.status
-                )));
-            }
-        }
+            Some(CliSpawn {
+                binary: bin,
+                args,
+                label: "claude auth login".to_owned(),
+            })
+        } else {
+            None
+        };
 
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Ok(LoginAction::Instruction {
-                message: "CLI login finished but credentials were not found; verify `claude auth status` and try again.".to_owned(),
-            });
-        }
-        match wait_for_credentials(settings.poll_interval, remaining, || async {
+        match run_cli_login(&settings, spawn, || async {
             self.discover_credential().await
         })
-        .await
+        .await?
         {
-            Ok(cred) => {
+            CliLoginOutcome::Found(cred) => {
                 let source = cred.source.clone();
                 let account = cred.user.clone();
                 self.set_runtime_credential(Some(cred));
@@ -1191,7 +1087,10 @@ impl AuthProvider for AnthropicProvider {
                     ),
                 })
             }
-            Err(_) => Ok(LoginAction::Instruction {
+            CliLoginOutcome::Expired => Ok(LoginAction::Instruction {
+                message: "CLI login finished but credentials were not found; verify `claude auth status` and try again.".to_owned(),
+            }),
+            CliLoginOutcome::TimedOut => Ok(LoginAction::Instruction {
                 message: "CLI login did not produce credentials before the timeout; check `claude auth status` or set ANTHROPIC_API_KEY.".to_owned(),
             }),
         }
@@ -1234,35 +1133,31 @@ impl AuthProvider for AnthropicProvider {
     }
 }
 
-fn error_message(raw: &serde_json::Value) -> Option<&str> {
-    raw.get("error").and_then(|e| {
-        e.get("message")
-            .and_then(|m| m.as_str())
-            .or_else(|| e.as_str())
-    })
-}
-
+/// Anthropic error bodies carry the diagnosis under `error` (a message or a
+/// bare string); a miss or a blank falls through to the raw-body dump that
+/// `error_from_response` and `post_sse` apply when the extractor returns
+/// `None`.
 fn anthropic_error_message(raw: &serde_json::Value) -> Option<String> {
-    error_message(raw)
-        .map(str::to_owned)
-        .or_else(|| Some(raw.to_string()))
+    crate::error::json_message(raw, &["error"])
 }
 
-fn default_model_info(id: &str) -> ModelInfo {
-    ModelInfo {
-        id: id.to_owned(),
-        display_name: Some(id.to_owned()),
-        context_window: None,
-        capabilities: vec![],
-        owned_by: Some("anthropic".to_owned()),
-        raw: None,
+/// Anthropic's tool-choice vocabulary — `auto`/`none`/`any`/`tool` — unlike
+/// the OpenAI-compatible wire's `auto`/`none`/`required`/`{"type":"function"}`.
+fn tool_choice_to_anthropic(tc: &crate::types::ToolChoice) -> serde_json::Value {
+    match tc {
+        crate::types::ToolChoice::Auto => serde_json::json!({"type":"auto"}),
+        crate::types::ToolChoice::None => serde_json::json!({"type":"none"}),
+        crate::types::ToolChoice::Required => serde_json::json!({"type":"any"}),
+        crate::types::ToolChoice::Named(name) => {
+            serde_json::json!({"type":"tool","name":name})
+        }
     }
 }
 
 /// Single-model fallback with the failure recorded in `raw`, so callers can
 /// tell a broken key/endpoint from a working one that exposes one model.
 fn fallback_models(id: &str, warning: &dyn std::fmt::Display) -> Vec<ModelInfo> {
-    let mut info = default_model_info(id);
+    let mut info = ModelInfo::fallback(id, Some("anthropic"));
     info.raw = Some(serde_json::json!({"warning": warning.to_string()}));
     vec![info]
 }
@@ -1583,6 +1478,30 @@ mod tests {
         provider()
             .build_chat_body_with_warnings(request)
             .map(|(body, _)| body)
+    }
+
+    /// The wire vocabulary is Anthropic's own — `any` where OpenAI says
+    /// `required`; the wire test pins it end-to-end, this pins the mapping
+    /// itself so a typo cannot ride through unnoticed.
+    #[test]
+    fn tool_choice_maps_to_the_anthropic_wire_format() {
+        use crate::types::ToolChoice;
+        assert_eq!(
+            tool_choice_to_anthropic(&ToolChoice::Auto),
+            json!({"type": "auto"})
+        );
+        assert_eq!(
+            tool_choice_to_anthropic(&ToolChoice::None),
+            json!({"type": "none"})
+        );
+        assert_eq!(
+            tool_choice_to_anthropic(&ToolChoice::Required),
+            json!({"type": "any"})
+        );
+        assert_eq!(
+            tool_choice_to_anthropic(&ToolChoice::Named("search".to_owned())),
+            json!({"type": "tool", "name": "search"})
+        );
     }
 
     /// A browser login has to yield the same credential shape a CLI import

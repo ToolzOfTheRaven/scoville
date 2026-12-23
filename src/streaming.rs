@@ -1,10 +1,13 @@
 //! SSE streaming primitives shared by built-in streaming providers.
 
-use crate::{Result, types::StreamEvent};
+use crate::{
+    Result,
+    types::{ChatResponse, FinishReason, Message, StreamEvent, ToolCall, Usage},
+};
 use bytes::Bytes;
 use futures_core::Stream;
 use futures_util::StreamExt;
-use std::pin::Pin;
+use std::{collections::BTreeMap, pin::Pin};
 
 /// Boxed stream of unified stream events.
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send + 'static>>;
@@ -149,6 +152,88 @@ where
     }
 }
 
+/// Rebuilds one `ChatResponse` from the deltas of a streamed reply.
+///
+/// Both streaming providers map their wire protocol onto the same unified
+/// [`StreamEvent`] vocabulary, so the accumulation tail — text, reasoning,
+/// index-keyed tool calls, model, finish reason, last raw payload — is the
+/// same on both sides. The per-provider *event mapping* stays in the provider,
+/// and so does any assembly that genuinely differs: usage parsing (Anthropic
+/// merges `input_tokens`/`output_tokens` across events, OpenAI replaces
+/// wholesale), Anthropic's thinking blocks (applied on the finished response),
+/// and the warnings channel. That split is why `finish` takes `usage` instead
+/// of guessing at it.
+#[derive(Debug, Default)]
+pub(crate) struct StreamAccumulator {
+    text: String,
+    reasoning: String,
+    tool_calls: BTreeMap<usize, ToolCall>,
+    /// Model reported by the stream; [`finish`] falls back to `"unknown"`.
+    pub(crate) model: Option<String>,
+    pub(crate) finish_reason: Option<FinishReason>,
+    /// Last raw payload seen, preserved on the response like a non-stream call.
+    pub(crate) raw: Option<serde_json::Value>,
+}
+
+impl StreamAccumulator {
+    /// Append a visible-text delta.
+    pub(crate) fn push_text(&mut self, delta: &str) {
+        self.text.push_str(delta);
+    }
+
+    /// Append a reasoning/thinking delta.
+    pub(crate) fn push_reasoning(&mut self, delta: &str) {
+        self.reasoning.push_str(delta);
+    }
+
+    /// Record one tool-call delta at `index`.
+    ///
+    /// `id` and `name` arrive once, on the first chunk for that index; later
+    /// chunks carry argument fragments only. Both providers stream in this
+    /// shape, so one entry point keeps the map consistent — and index gaps
+    /// produce no placeholder calls, unlike a resized `Vec`.
+    pub(crate) fn push_tool_call(
+        &mut self,
+        index: usize,
+        id: Option<&str>,
+        name: Option<&str>,
+        arguments_delta: &str,
+    ) {
+        let entry = self.tool_calls.entry(index).or_insert_with(|| ToolCall {
+            id: String::new(),
+            name: String::new(),
+            arguments: String::new(),
+        });
+        if let Some(id) = id {
+            entry.id = id.to_owned();
+        }
+        if let Some(name) = name {
+            entry.name = name.to_owned();
+        }
+        entry.arguments.push_str(arguments_delta);
+    }
+
+    /// Assemble the final response: assistant message, index-ordered tool
+    /// calls, reasoning when any arrived, and the stream's model (or
+    /// `"unknown"`). Usage and provider id are the caller's — see the type
+    /// docs for why.
+    pub(crate) fn finish(self, provider: &str, usage: Usage) -> ChatResponse {
+        let mut message = Message::assistant(self.text);
+        message.tool_calls = self.tool_calls.into_values().collect();
+        if !self.reasoning.is_empty() {
+            message.reasoning = Some(self.reasoning);
+        }
+        ChatResponse {
+            provider: provider.to_owned(),
+            model: self.model.unwrap_or_else(|| "unknown".to_owned()),
+            message,
+            finish_reason: self.finish_reason,
+            usage,
+            raw: self.raw,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,5 +323,66 @@ mod tests {
         }
         assert_eq!(events.len(), 1, "one event for one line");
         assert_eq!(events[0].data, "\u{4e2d}\u{6587} emoji end");
+    }
+
+    /// The accumulation tail both providers used to carry verbatim: deltas in,
+    /// one assembled `ChatResponse` out.
+    #[test]
+    fn accumulator_rebuilds_the_response_from_deltas() {
+        let mut acc = StreamAccumulator::default();
+        acc.push_text("Hello ");
+        acc.push_text("world");
+        acc.push_reasoning("think");
+        acc.push_reasoning(" harder");
+        acc.push_tool_call(0, Some("call_1"), Some("search"), "{\"q\":");
+        acc.push_tool_call(0, None, None, "\"rust\"}");
+        acc.push_tool_call(2, Some("call_3"), Some("fetch"), "{}");
+        acc.finish_reason = Some(FinishReason::ToolCalls);
+        acc.raw = Some(serde_json::json!({"id": "resp_1"}));
+
+        let resp = acc.finish("test", Usage::default());
+        assert_eq!(resp.text(), "Hello world");
+        assert_eq!(resp.message.reasoning.as_deref(), Some("think harder"));
+        assert_eq!(resp.finish_reason, Some(FinishReason::ToolCalls));
+        assert_eq!(resp.model, "unknown", "no model on the stream");
+        assert_eq!(resp.raw, Some(serde_json::json!({"id": "resp_1"})));
+        // Index-ordered, and a gap (index 1) yields no placeholder call.
+        assert_eq!(
+            resp.message.tool_calls,
+            vec![
+                ToolCall {
+                    id: "call_1".to_owned(),
+                    name: "search".to_owned(),
+                    arguments: "{\"q\":\"rust\"}".to_owned(),
+                },
+                ToolCall {
+                    id: "call_3".to_owned(),
+                    name: "fetch".to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+            ]
+        );
+    }
+
+    /// No reasoning deltas leave `reasoning` as `None` (not an empty string),
+    /// and a model reported mid-stream wins over the fallback.
+    #[test]
+    fn accumulator_keeps_reasoning_none_and_uses_the_stream_model() {
+        let mut acc = StreamAccumulator::default();
+        acc.push_text("hi");
+        acc.model = Some("claude-x".to_owned());
+
+        let resp = acc.finish(
+            "test",
+            Usage {
+                prompt_tokens: Some(2),
+                completion_tokens: Some(3),
+                total_tokens: Some(5),
+            },
+        );
+        assert_eq!(resp.message.reasoning, None);
+        assert_eq!(resp.model, "claude-x");
+        assert!(resp.message.tool_calls.is_empty());
+        assert_eq!(resp.usage.total_tokens, Some(5));
     }
 }

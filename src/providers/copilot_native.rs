@@ -20,7 +20,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 /// Best-effort detection of the GitHub Copilot CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,30 +33,11 @@ pub struct CopilotCliStatus {
 /// Locate the Copilot CLI binary using an explicit path or `COPILOT_CLI_PATH`,
 /// falling back to searching `PATH` for `copilot` / `copilot.exe`.
 pub fn detect_copilot_cli(cli_path: Option<PathBuf>) -> Option<PathBuf> {
-    if let Some(path) = cli_path {
-        if path.components().count() > 1 {
-            return path.exists().then_some(path);
-        }
-        return find_in_path(&path);
-    }
-    if let Some(from_env) = std::env::var_os("COPILOT_CLI_PATH") {
-        let path = PathBuf::from(from_env);
-        if path.components().count() > 1 {
-            return path.exists().then_some(path);
-        }
-        if let Some(found) = find_in_path(&path) {
-            return Some(found);
-        }
-    }
-    find_in_path(&PathBuf::from("copilot")).or_else(|| find_in_path(&PathBuf::from("copilot.exe")))
-}
-
-fn find_in_path(bin: &PathBuf) -> Option<PathBuf> {
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|dir| dir.join(bin))
-            .find(|candidate| candidate.is_file())
-    })
+    crate::cli_auth::find_executable(
+        cli_path,
+        Some("COPILOT_CLI_PATH"),
+        &["copilot", "copilot.exe"],
+    )
 }
 
 /// Detect the Copilot CLI and try `copilot --version` with a short timeout.
@@ -72,18 +53,17 @@ pub async fn copilot_cli_version(cli_path: Option<PathBuf>) -> CopilotCliStatus 
         };
     };
 
-    let version = tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::process::Command::new(&path)
-            .arg("--version")
-            .output()
-            .await
-    })
+    let version = crate::cli_auth::run_cli_command(
+        &path,
+        &["--version".to_owned()],
+        false,
+        crate::cli_auth::PROBE_TIMEOUT,
+    )
     .await
     .ok()
-    .and_then(|res| res.ok())
-    .filter(|out| out.status.success())
+    .filter(|out| out.success())
     .map(|out| {
-        String::from_utf8_lossy(&out.stdout)
+        out.stdout
             .lines()
             .next()
             .unwrap_or_default()

@@ -530,6 +530,20 @@ impl ChatResponse {
     }
 }
 
+/// Reattribute a response from a delegating provider so the harness sees the
+/// wrapper's id rather than the inner provider's.
+pub(crate) fn rebrand_response(response: &mut ChatResponse, id: &str) {
+    response.provider = id.to_owned();
+}
+
+/// Reattribute a delegated stream event in place; only the terminal `Done`
+/// event carries a response to rebrand.
+pub(crate) fn rebrand_event(event: &mut StreamEvent, id: &str) {
+    if let StreamEvent::Done { response } = event {
+        response.provider = id.to_owned();
+    }
+}
+
 /// A streaming event.
 ///
 /// `Done` carries `ChatResponse` by value as part of the public API; boxing it
@@ -578,6 +592,49 @@ pub struct ModelInfo {
     /// Provider-specific raw metadata.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw: Option<serde_json::Value>,
+}
+
+impl ModelInfo {
+    /// Construct from an entry in a `/models`-style `data` array.
+    ///
+    /// Entries without an `id` are skipped. `display_name` prefers the
+    /// entry's own field and falls back to the id, matching what every list
+    /// path shows; the original object is preserved in `raw` so
+    /// provider-specific metadata is never silently dropped.
+    pub(crate) fn from_list_entry(entry: serde_json::Value) -> Option<Self> {
+        let id = entry.get("id").and_then(|v| v.as_str())?.to_owned();
+        let display_name = entry
+            .get("display_name")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .or_else(|| Some(id.clone()));
+        let owned_by = entry
+            .get("owned_by")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        Some(Self {
+            id,
+            display_name,
+            context_window: None,
+            capabilities: Vec::new(),
+            owned_by,
+            raw: Some(entry),
+        })
+    }
+
+    /// Listing for a configured default when no model list is available.
+    /// `owned_by` names the provider when known; `display_name` mirrors the
+    /// id, the convention every list path uses.
+    pub(crate) fn fallback(id: &str, owned_by: Option<&str>) -> Self {
+        Self {
+            id: id.to_owned(),
+            display_name: Some(id.to_owned()),
+            context_window: None,
+            capabilities: Vec::new(),
+            owned_by: owned_by.map(str::to_owned),
+            raw: None,
+        }
+    }
 }
 
 /// Capabilities a model/provider may support.
