@@ -1,9 +1,10 @@
 //! Cost estimation for chat calls.
 //!
-//! Rates come from two places, in this order: a [`ModelPricing`] the harness
-//! registered for a (provider, model) pair, and the built-in catalog
-//! ([`crate::catalog`]) as the fallback. [`calculate_cost`] turns a [`Usage`]
-//! report plus those rates into a [`UsageCost`] breakdown.
+//! Rates come from one place: a [`ModelPricing`] the harness registered for a
+//! (provider, model) pair with [`crate::Client::register_pricing`]. Local
+//! servers have no per-token price to report, so registration is the normal
+//! path, not a workaround. [`calculate_cost`] turns a [`Usage`] report plus
+//! those rates into a [`UsageCost`] breakdown.
 //!
 //! Honest degradation throughout: no pricing registered or no tokens reported
 //! yields `None`, never an invented number. [`CostGap`] says which of the two
@@ -43,7 +44,7 @@ pub struct ModelPricing {
 }
 
 /// A long-context price tier: these rates replace the base ones above a token
-/// threshold. Mirrors the shape pi's catalog uses (`inputTokensAbove`).
+/// threshold.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PriceTier {
     /// Input tokens (cached and uncached alike) above which this tier applies.
@@ -211,11 +212,11 @@ impl<'a> std::iter::Sum<&'a UsageCost> for UsageCost {
 ///
 /// `estimate_cost` collapses two very different situations into `None`: a model
 /// nobody priced, and a model priced but silent about its tokens. A caller
-/// reporting spend wants to know which — one is a catalog gap to file, the other
-/// is a provider quirk on this response.
+/// reporting spend wants to know which — one is a registration gap to file, the
+/// other is a provider quirk on this response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CostGap {
-    /// Neither registered pricing nor the bundled catalog covers this pair.
+    /// No registered pricing covers this pair.
     UnpricedModel {
         /// Provider id as reported on the response.
         provider: String,

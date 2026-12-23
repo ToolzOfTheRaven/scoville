@@ -1,10 +1,13 @@
 //! # Scoville
 //!
-//! One common Rust API for multiple AI inference providers.
+//! One common Rust API for local AI inference.
 //!
 //! The goal is to make it easy to plug AI inference into an existing harness:
-//! register providers, list models, check/login auth where supported, and send
-//! the same `ChatRequest` regardless of backend.
+//! register providers, list models, and send the same `ChatRequest` regardless
+//! of backend. The built-in provider speaks the OpenAI-compatible wire format
+//! that local servers expose (llama.cpp, Strata, Ollama, LM Studio, vLLM), and
+//! the [`InferenceProvider`] trait stays open so a harness can wrap anything
+//! else without forking this crate.
 //!
 //! ## Supported providers (built-in)
 //!
@@ -13,18 +16,15 @@
 //!
 //! - `OpenAiCompatibleProvider` — any OpenAI-compatible `/v1/chat/completions` endpoint
 //!   (llama.cpp, Strata, Ollama, LM Studio, vLLM, proxies, etc.)
-//! - `AnthropicProvider` — Anthropic Messages API
-//! - `OpenRouterProvider` — OpenRouter (OpenAI-compatible, with attribution headers)
-//! - `CopilotProvider` — GitHub Copilot (proxy mode, or external SDK adapter hook)
 //!
 //! ## Reasoning / chain-of-thought
 //!
 //! Reasoning-capable models can think before answering. Attach a [`Reasoning`]
 //! request to ask for it, and providers that support it stream the thought as
 //! [`StreamEvent::ReasoningDelta`] events ahead of the answer, reporting the
-//! accumulated text on [`ChatResponse::reasoning()`]. Anthropic extended thinking
-//! and OpenAI-compatible `reasoning_content`/`reasoning_effort` are both wired up;
-//! providers without a reasoning knob ignore the request.
+//! accumulated text on [`ChatResponse::reasoning()`]. OpenAI-compatible
+//! `reasoning_content`/`reasoning_effort` is wired up; providers without a
+//! reasoning knob ignore the request.
 //!
 //! ```no_run
 //! # #[cfg(feature = "streaming")]
@@ -33,7 +33,7 @@
 //! use scoville::{Reasoning, StreamEvent, types::{ChatRequest, Message}};
 //! let mut stream = client
 //!     .chat_stream(
-//!         Some("anthropic"),
+//!         None,
 //!         ChatRequest::new(vec![Message::user("Think, then answer.")])
 //!             .reasoning(Reasoning::high()),
 //!     )
@@ -50,18 +50,14 @@
 //!
 //! ## Cost estimation
 //!
-//! [`Client::estimate_cost`] prices a response with no setup: the response
-//! already carries its provider and model, so [`catalog`] resolves the rates
-//! automatically for the built-in providers (Anthropic, OpenRouter, Copilot,
-//! OpenAI). Long-context price tiers and cache rates are applied when the
-//! catalog has them.
-//!
-//! Register a [`ModelPricing`] to override a bundled rate — a negotiated price,
-//! or a model the catalog does not cover. Responses carry cache
-//! buckets when the provider reports them (Anthropic's
-//! `cache_read_input_tokens`, OpenAI's `prompt_tokens_details.cached_tokens`),
-//! so cached tokens are priced at their real rate, not the full input rate.
-//! Unpriced models or tokenless responses honestly yield `None`, and
+//! [`Client::estimate_cost`] prices a response from rates you registered: the
+//! response already carries its provider and model, so one
+//! [`Client::register_pricing`] call per local model is the whole setup. Local
+//! servers have no per-token price to report, so registration is the normal
+//! path, not a workaround. Responses carry cache buckets when the provider
+//! reports them (OpenAI's `prompt_tokens_details.cached_tokens`), so cached
+//! tokens are priced at their real rate, not the full input rate. Unregistered
+//! models or tokenless responses honestly yield `None`, and
 //! [`Client::cost_gap`] says which of the two happened.
 //!
 //! Streamed calls carry tokens too: streaming requests opt into the server's
@@ -70,16 +66,12 @@
 //! ```no_run
 //! # async fn demo(client: &mut scoville::Client) -> scoville::Result<()> {
 //! use scoville::{ModelPricing, types::{ChatRequest, Message}};
-//! // Optional: override the catalog price for this pair.
-//! client.register_pricing(
-//!     "anthropic",
-//!     "claude-sonnet-4-5",
-//!     ModelPricing::new(3.0, 15.0).with_cache(0.30, 3.75),
-//! );
+//! // Register the rate for your local model.
+//! client.register_pricing("llamacpp", "llama3", ModelPricing::new(0.5, 1.5));
 //! let resp = client
 //!     .chat(
-//!         Some("anthropic"),
-//!         ChatRequest::new(vec![Message::user("Hello")]).model("claude-sonnet-4-5"),
+//!         Some("llamacpp"),
+//!         ChatRequest::new(vec![Message::user("Hello")]).model("llama3"),
 //!     )
 //!     .await?;
 //! if let Some(cost) = client.estimate_cost(&resp) {
@@ -96,10 +88,10 @@
 //! # async fn total(client: &scoville::Client) -> String {
 //! use scoville::{CostLedger, types::{ChatRequest, Message}};
 //! let mut ledger = CostLedger::default();
-//! for model in ["claude-sonnet-4-5", "claude-haiku-4-5"] {
+//! for model in ["llama3", "mistral-7b"] {
 //!     let resp = client
 //!         .chat(
-//!             Some("anthropic"),
+//!             Some("llamacpp"),
 //!             ChatRequest::new(vec![Message::user("Hello")]).model(model),
 //!         )
 //!         .await;
@@ -111,18 +103,19 @@
 //!
 //! ## Context window
 //!
-//! The same catalog publishes each model's context limits, so a harness can
-//! measure how full a conversation is without naming anything: the response
-//! carries its provider and model, and [`Client::context_gauge`] reads the
-//! window from there. [`Client::model_limits`] answers for a pair directly, and
-//! [`Client::list_models`] fills in a window a backend left blank.
+//! Scoville never guesses a context window — but a harness usually knows one
+//! already: it configured the local server it is talking to. [`ContextGauge`]
+//! takes that window and the response's usage report and answers how full the
+//! conversation is, so the number comes from somewhere real instead of a lookup
+//! table.
 //!
 //! ```no_run
-//! # fn between_turns(client: &scoville::Client, resp: &scoville::ChatResponse) -> Option<String> {
+//! # fn between_turns(window: u32, resp: &scoville::ChatResponse) -> Option<String> {
+//! use scoville::ContextGauge;
 //! // `used` counts the whole prompt the provider read, cache hits included:
 //! // the buckets are kept separate by convention, so `prompt_tokens` alone
 //! // would understate a mostly-cached prompt.
-//! let gauge = client.context_gauge(resp)?;
+//! let gauge = ContextGauge::new(window, &resp.usage)?;
 //! if !gauge.fits(4_000) {
 //!     return Some(format!("{} left of {}", gauge.remaining(), gauge.window()));
 //! }
@@ -130,10 +123,9 @@
 //! # }
 //! ```
 //!
-//! Like the cost side, it degrades instead of inventing: `None` for a model the
-//! catalog does not cover, and `None` for a response that reported no input
-//! tokens — a gauge reading 0% after a silent report would be a number nobody
-//! measured.
+//! Like the cost side, it degrades instead of inventing: `None` for a zero
+//! window, and `None` for a response that reported no input tokens — a gauge
+//! reading 0% after a silent report would be a number nobody measured.
 //!
 //! ## Quick start
 //!
@@ -167,31 +159,22 @@
 //!
 //! - `streaming`: SSE streaming via `Client::chat_stream` and the `streaming` module.
 //! - `local`: local backend profiles, health checks, readiness waiting, and discovery.
-//! - `copilot`: Copilot CLI detection and `providers::CopilotSessionAdapter` wiring
-//!   for native `copilot-sdk` integrations.
 //! - `full`: enables all available features.
 //!
 //! ## Design notes
 //!
 //! - The crate exposes a provider trait ([`provider::InferenceProvider`]) so you can
-//!   wrap existing SDKs (copilot-sdk, anthropic SDKs, etc.) without forking this crate.
-//! - Built-in providers use `reqwest` + the provider's HTTP API to avoid hard-coupling
-//!   to fast-moving third-party SDK APIs.
-//! - Copilot native mode is intentionally exposed as an adapter hook because Copilot's
-//!   official/runtime protocol is JSON-RPC and best handled by a dedicated SDK.
+//!   wrap existing SDKs or remote APIs without forking this crate.
+//! - The built-in provider uses `reqwest` + the OpenAI-compatible HTTP API to
+//!   avoid hard-coupling to fast-moving third-party SDK APIs.
 
-pub mod catalog;
-pub mod cli_auth;
 pub mod client;
 pub mod cost;
 pub mod error;
-// The oauth module documents itself with `//!`; an outer doc here would shadow
-// those inner docs and break the intra-doc links inside them.
-#[cfg(feature = "native-providers")]
-pub mod oauth;
 pub mod provider;
 #[cfg(feature = "native-providers")]
 pub mod providers;
+#[cfg(feature = "native-providers")]
 mod redact;
 #[cfg(feature = "streaming")]
 pub mod streaming;
@@ -208,7 +191,7 @@ pub use streaming::{EventStream, SseDecoder, SseEvent, sse_events};
 pub use types::{
     ChatRequest, ChatResponse, Content, ContentPart, ContextGauge, FinishReason, Message,
     ModelCapability, ModelInfo, ModelLimits, RESPONSE_WARNINGS_KEY, Reasoning, ReasoningEffort,
-    ResponseFormat, Role, StreamEvent, ThinkingBlock, ToolCall, ToolChoice, ToolDefinition, Usage,
+    ResponseFormat, Role, StreamEvent, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
 
 /// The README's examples are compiled as doctests, so the user-facing docs cannot
@@ -217,16 +200,14 @@ pub use types::{
 /// This item exists only while rustdoc runs doctests (`cfg(doctest)`), so it never
 /// appears in the published docs and costs nothing in a normal build. It is gated
 /// on the features the examples reach for — `chat_stream` needs `streaming`, the
-/// discovery example needs `local`, the adapter one needs `copilot`, and every
-/// `providers::` path needs `native-providers` — so `cargo test --all-features`
-/// checks the whole README while a narrower build does not fail on examples it
-/// cannot compile.
+/// discovery example needs `local`, and every `providers::` path needs
+/// `native-providers` — so `cargo test --all-features` checks the whole README
+/// while a narrower build does not fail on examples it cannot compile.
 #[cfg(all(
     doctest,
     feature = "native-providers",
     feature = "streaming",
-    feature = "local",
-    feature = "copilot"
+    feature = "local"
 ))]
 #[doc = include_str!("../README.md")]
 pub struct ReadmeExamples;

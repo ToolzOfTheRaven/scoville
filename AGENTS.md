@@ -8,9 +8,9 @@ not what it ideally should do.
 
 ## 1. What this crate is
 
-`scoville` — a Rust library that exposes **one** chat API over many AI inference
-providers (Anthropic, OpenRouter, GitHub Copilot, and any OpenAI-compatible
-endpoint such as llama.cpp / Ollama / LM Studio / vLLM / Strata).
+`scoville` — a Rust library that exposes **one** chat API over local AI inference
+backends (llama.cpp / Ollama / LM Studio / vLLM / Strata, and any
+OpenAI-compatible endpoint).
 
 It is a **library, not a binary**. There is no `main.rs`. The consumer is an
 existing "harness" that registers providers and sends a `ChatRequest`.
@@ -37,29 +37,19 @@ src/
   client.rs           Client registry, routing, harness_snapshot, cost resolution
   cost.rs             ModelPricing/PriceTier/UsageCost + calculate_cost (pure math),
                       CostGap (why a call went unpriced), CostLedger (session total)
-  catalog.rs          built-in model catalog lookup: prices + context limits
-  prices.json         derived data from the pi-ai provider catalog — not hand-tuned
   error.rs            Error enum (thiserror) + Result alias + error_from_response/json_message
   streaming.rs        SSE decoder (feature = streaming)
-  cli_auth.rs         shared CLI/credential spine: exec discovery, run_cli_login, probe_secret/keychain_secret
-  oauth.rs            browser OAuth (PKCE): authorize URLs, loopback callback server, token exchange
   redact.rs           redacted_debug! macro for credential-bearing types (private)
   providers/
     mod.rs            re-exports, cfg gates
     http.rs           shared HTTP plumbing: client builder, URL joining (/v1 dedup), headers, SSE preamble
     openai_compatible.rs  the workhorse — most local backends are this
-    anthropic.rs      Messages API + CLI/browser OAuth credential lifecycle (largest file)
-    openrouter.rs     OpenAI-compatible + attribution headers
-    copilot.rs        proxy mode + CLI token import + GitHub device flow
-    copilot_native.rs feature = copilot; CopilotSessionAdapter bridge
     local.rs          feature = local; profiles, health checks, discovery
  tests/
   common/mod.rs            shared hand-rolled TCP servers (spawn_json_server/spawn_raw_server/spawn_sequence_server, sse)
   integration_http.rs      required-features = ["native-providers"]
   integration_streaming.rs required-features = ["streaming"]
   integration_local.rs     required-features = ["local"]
-  integration_copilot.rs   required-features = ["copilot", "native-providers"]
-  integration_copilot_auth.rs required-features = ["copilot", "native-providers"]
 ```
 
 ---
@@ -78,7 +68,7 @@ cargo run --example basic
 The README's `rust` blocks are compiled as doctests: `src/lib.rs` pulls it in with
 `#[cfg(doctest)] #[doc = include_str!("../README.md")] pub struct ReadmeExamples;`,
 gated on the features the examples reach for (`native-providers`, `streaming`,
-`local`, `copilot`), so only `--all-features` checks them. Editing a README
+`local`), so only `--all-features` checks them. Editing a README
 example is therefore an API change — a snippet that stops compiling fails
 `cargo test --all-features`. The item is `cfg(doctest)`, so it never reaches the
 published docs.
@@ -89,8 +79,8 @@ published docs.
 for f in "" "--no-default-features" \
          "--no-default-features --features streaming" \
          "--no-default-features --features local" \
-         "--no-default-features --features copilot" \
-         "--features copilot" "--all-features"; do
+         "--no-default-features --features native-providers,streaming" \
+         "--all-features"; do
   cargo check $f --all-targets || echo "FAILED: $f"
 done
 ```
@@ -103,16 +93,15 @@ catch that. Always check `--no-default-features` combinations.
 
 | Flag | Implies | Gates |
 |---|---|---|
-| `native-providers` | — (default) | `reqwest`-based providers, `src/providers/*`, `src/oauth.rs`; also pulls the PKCE deps (`sha2`, `base64`, `getrandom`) for browser OAuth |
+| `native-providers` | — (default) | `reqwest`-based providers: `src/providers/http.rs` + `openai_compatible.rs` |
 | `streaming` | `native-providers` | SSE, `Client::chat_stream`, `InferenceProvider::chat_stream` |
 | `local` | `native-providers` | `LocalProfile`, health checks, discovery |
-| `copilot` | — | `copilot_native.rs`, `CopilotSessionAdapter` |
 | `full` | all of the above | convenience |
 
 Rules when editing:
 
-- `copilot` does **not** imply `native-providers`. If a file uses
-  `scoville::providers::...`, it needs `native-providers` (or `full`) declared.
+- Every provider module sits behind `native-providers` (or `full`). If a file
+  uses `scoville::providers::...`, it needs one of those declared.
 - Any new module gated behind a feature must be added to `src/lib.rs` **and**
   re-exported from `src/providers/mod.rs` if it is a provider.
 - New `[[example]]` / `[[test]]` targets need `required-features` set, or they
@@ -127,7 +116,7 @@ Everything hangs off two traits in `src/provider.rs`.
 ```rust
 #[async_trait]
 pub trait InferenceProvider: Send + Sync {
-    fn id(&self) -> &str;                       // stable, lowercase, e.g. "anthropic"
+    fn id(&self) -> &str;                       // stable, lowercase, e.g. "llamacpp"
     fn display_name(&self) -> &str;             // default: id()
     fn info(&self) -> ProviderInfo;             // default: empty metadata
     async fn list_models(&self) -> Result<Vec<ModelInfo>>;
@@ -185,9 +174,9 @@ overrides it and errors with `ProviderNotFound` on an unknown id.
   `Error::Unsupported`, `Error::Timeout`.
 - Provider-specific error JSON should be parsed into a readable message via
   the shared `error::error_from_response` (checks the status *first*, reads the
-  body under `MAX_ERROR_BODY_BYTES`) plus a per-provider extractor
-  (`anthropic_error_message`, `openai_error_message`, …) — do not surface a
-  raw status code to the harness.
+  body under `MAX_ERROR_BODY_BYTES`) plus a per-provider message extractor
+  (a closure over the provider's error JSON keys) — do not surface a raw
+  status code to the harness.
 - New wire providers build on `providers::http` (client builder, URL joining
   with `/v1` dedup, validated headers, SSE post-and-stream preamble) instead of
   growing per-provider copies.
@@ -199,8 +188,6 @@ overrides it and errors with `ProviderNotFound` on an unknown id.
 - `#[async_trait]` on trait impls; keep providers `Send + Sync`.
 - Timeouts are explicit (`Duration` args, `tokio::time::timeout`). No unbounded
   waits. See `DEFAULT_PROBE_TIMEOUT_MS` / `DEFAULT_POLL_INTERVAL_MS` in `local.rs`.
-- Credentials may refresh; expiry checks include a skew allowance. Do not remove
-  the skew — tokens expiring mid-flight is exactly what it prevents.
 
 **Docs**
 - Public items get `///` docs. `src/lib.rs` carries the crate-level docs and a
@@ -238,8 +225,8 @@ overrides it and errors with `ProviderNotFound` on an unknown id.
 ## 7. Testing conventions
 
 - **Unit tests** live in `#[cfg(test)] mod tests` inside the source file. They
-  test pure logic: credential parsing, expiry skew, header construction, SSE
-  decoding, JSON mapping.
+  test pure logic: pricing math, header construction, SSE decoding, JSON
+  mapping, wire-format round-trips.
 - **Integration tests** in `tests/` spin up a **hand-rolled TCP server** on
   `127.0.0.1:0` (the shared `spawn_json_server` / `spawn_raw_server` /
   `spawn_sequence_server` / `sse` helpers in `tests/common/mod.rs`) that
@@ -263,10 +250,6 @@ Two feature-gating defects were fixed before the first alpha:
   `src/`, emitting an `unused dependency` warning for every downstream user.
   It has been removed. If instrumentation comes back, re-add the dependency in
   the same commit as its first call site — not before.
-
-`tests/integration_copilot.rs` was **never** affected; it already declared
-`required-features = ["copilot"]`. An earlier revision of this file claimed
-otherwise, which was simply wrong.
 
 **Invariant to preserve:** every `[[example]]` and `[[test]]` target touching a
 feature-gated item must declare the features it needs. Verify with the §3 matrix
@@ -324,11 +307,8 @@ it does not build examples or tests.
 - Do not swap rustls for openssl, or tokio for async-std.
 - Do not add heavy dependencies (mock frameworks, full SDK crates). The whole
   point is HTTP-first, low-dependency built-ins. Third-party SDKs are integrated
-  *by the user* through `InferenceProvider` / `CopilotSessionAdapter`.
+  *by the user* through `InferenceProvider`.
 - Do not collapse `Content::Parts` into text, or drop `raw` payloads.
-- Do not "simplify" the Anthropic OAuth/CLI credential path — it encodes real
-  behaviour (file credentials, keychain lookup, refresh, expiry skew) that is
-  covered by unit tests.
 - Do not rename provider `id()`s or public type names without calling it a
   breaking change.
 - Do not decode SSE per HTTP chunk. The decoder owns a byte buffer for a reason
@@ -339,19 +319,9 @@ it does not build examples or tests.
 - Do not hand-write `Debug` for credential-bearing types; use `redacted_debug!`
   so the secret/non-secret split stays an explicit per-field marker.
 - Do not leave the feature matrix red.
-- Do not hand-tune individual prices in `src/prices.json`. It is derived data
-  from the pi-ai provider catalog (the file carries `source`, `pi_version` and
-  `generated_at`), so a one-off edit is silently undone by the next refresh —
-  fix it upstream or regenerate from the catalog. The generator lives at
-  `scripts/gen_price_catalog.py` (reads the installed pi-ai catalog under
-  `~/.pi/agent/install/releases/<v>/node_modules/@earendil-works/pi-ai/dist/providers/data`)
-  and writes both `src/prices.json` and its `generated_at`. Commit it with any
-  data refresh. It ships in the crate tarball because cargo includes every
-  non-ignored file — `catalog.rs` only `include_str!`s the JSON, not the script,
-  so check `cargo package --list` if you move or ignore it.
-- Do not price a router alias (`openrouter/auto`, `openrouter/fusion`, …) at
-  zero. Its cost depends on the model it dispatches to, so the honest answer is
-  `None`, not `$0`. Genuinely free models (`:free`) keep their real zero.
+- Do not price a model you have no rate for. An unregistered model must cost
+  `None` (a `CostGap::UnpricedModel`), never `$0` — that is exactly why
+  `resolve_pricing` returns `Option` and estimation degrades honestly.
 
 ---
 
@@ -360,13 +330,12 @@ it does not build examples or tests.
 | Task | Start here |
 |---|---|
 | New provider | `src/providers/openai_compatible.rs` (simplest full example) |
-| Streaming behaviour | `src/streaming.rs`, then `anthropic.rs::stream_response` |
-| Auth / login flow | `src/provider.rs`, `src/cli_auth.rs`, `src/oauth.rs`, `anthropic.rs::auth_status` |
+| Streaming behaviour | `src/streaming.rs`, then `openai_compatible.rs::stream_response` |
+| Auth / login flow | `src/provider.rs` (traits), `openai_compatible.rs::auth_status` (the only impl) |
 | Local server discovery | `src/providers/local.rs` |
 | Public API change | `src/lib.rs` re-exports + README + doctest (README blocks are compiled — see §3) |
-| Prices / cost estimation | `src/cost.rs` (math), `src/catalog.rs` (lookup), `src/prices.json` (data) |
-| Context limits / window gauge | `src/types.rs` (`ModelLimits`, `ContextGauge`), `src/catalog.rs::limits`, `src/client.rs::context_gauge` |
-| Refreshing catalog data | `scripts/gen_price_catalog.py` — regenerate, never hand-edit `prices.json` |
+| Prices / cost estimation | `src/cost.rs` (math), `src/client.rs::register_pricing` / `resolve_pricing` (the only rate source) |
+| Context limits / window gauge | `src/types.rs` (`ModelLimits`, `ContextGauge::new`) — the harness supplies the window it configured |
 | Wire-format bug | the `build_*_body` / `parse_*_response` fns + `providers/http.rs`, then `tests/common/mod.rs` |
 | Feature-flag breakage | `Cargo.toml` + the matrix in §3 |
 | Cutting a release | §10 below |
@@ -377,10 +346,10 @@ it does not build examples or tests.
 
 Run these in order. Skipping step 3 is how a release ships broken.
 
-1. **Bump `version`** in `Cargo.toml`. Pre-releases use an `-alpha.N` / `-beta.N`
-   suffix (`0.1.0-alpha.1`). Cargo never resolves pre-releases implicitly, so any
-   README snippet must name the **exact** version — `scoville = "0.1"` will not
-   match `0.1.0-alpha.1`.
+1. **Bump `version`** in `Cargo.toml`. Plain `X.Y.Z` — no pre-release suffixes;
+   the `-alpha.N` line ended at `v0.1.0-alpha.7`. For `0.x`, `scoville = "0.1"`
+   matches any `0.1.x` (`^0.1` semantics), so README snippets may pin the minor;
+   name the exact patch only when demoing a fix that landed in it.
 2. **Write the release notes** — `CHANGELOG.md` is a local-only drafting
    artifact (gitignored since alpha.5; untracked files never ship in the
    tarball). Move entries out of `[Unreleased]` into a dated section, then
@@ -408,6 +377,6 @@ Run these in order. Skipping step 3 is how a release ships broken.
    revoke it on crates.io immediately.
 
 Docs build automatically on publish via `[package.metadata.docs.rs]`
-(`all-features = true`), so the rendered API covers `streaming`, `local` and
-`copilot` rather than only the default feature set. Check https://docs.rs/scoville
+(`all-features = true`), so the rendered API covers `streaming` and `local`
+rather than only the default feature set. Check https://docs.rs/scoville
 a few minutes after publishing.

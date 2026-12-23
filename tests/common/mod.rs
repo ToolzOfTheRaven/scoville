@@ -155,21 +155,6 @@ pub fn sse(event: &str, data: &str) -> String {
     format!("event: {event}\ndata: {data}\n\n")
 }
 
-/// An anthropic provider pointed at a test server, with a fixed test key and
-/// default model. Every anthropic wire test starts from here.
-pub fn anthropic_provider(
-    base_url: &str,
-    default_model: &str,
-) -> scoville::providers::AnthropicProvider {
-    scoville::providers::AnthropicProvider::new(
-        scoville::providers::AnthropicConfig::default()
-            .with_api_key("test-key")
-            .with_base_url(base_url.to_owned())
-            .with_default_model(default_model.to_owned()),
-    )
-    .expect("provider")
-}
-
 /// A canned minimal OpenAI-compatible chat response.
 pub fn openai_chat_response(model: &str, text: &str) -> serde_json::Value {
     json!({

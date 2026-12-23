@@ -3,8 +3,8 @@
 //! A harness builds a [`ChatRequest`] from these types and reads a
 //! [`ChatResponse`] back, whatever backend is behind it. The point of the
 //! model is the overlap between providers: roles, tool calls, reasoning and
-//! usage all have a shape here that Anthropic, OpenRouter, Copilot and the
-//! OpenAI-compatible servers can each map onto without losing meaning.
+//! usage all have a shape here that any built-in or custom provider can map
+//! onto without losing meaning.
 //!
 //! Where providers genuinely differ, the difference is kept rather than
 //! flattened away — `Content` can stay structured instead of collapsing to a
@@ -77,18 +77,6 @@ pub enum ContentPart {
     Json { value: serde_json::Value },
 }
 
-/// A structured thinking/reasoning block.
-///
-/// Anthropic signs thinking blocks; the signature must be echoed back on
-/// subsequent requests or the API rejects the turn. Other providers may leave
-/// `signature` empty.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ThinkingBlock {
-    pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signature: Option<String>,
-}
-
 /// A chat message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
@@ -97,14 +85,11 @@ pub struct Message {
     /// Reasoning/thinking text, kept separate from `content`.
     ///
     /// Providers that expose chain-of-thought (OpenAI-compatible
-    /// `reasoning_content`, Anthropic `thinking` blocks) deliver it here, so a
-    /// harness can render it distinctly — or drop it before re-sending the
-    /// conversation — without parsing it back out of the visible reply.
+    /// `reasoning_content`) deliver it here, so a harness can render it
+    /// distinctly — or drop it before re-sending the conversation — without
+    /// parsing it back out of the visible reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
-    /// Structured thinking blocks (preserves signatures for round-tripping).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub thinking_blocks: Vec<ThinkingBlock>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// For [`Role::Tool`] messages: the call this result answers.
@@ -125,7 +110,6 @@ impl Message {
             role,
             content: content.into(),
             reasoning: None,
-            thinking_blocks: Vec::new(),
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
@@ -133,12 +117,6 @@ impl Message {
         }
     }
 
-    /// Attach structured thinking blocks and keep the flat `reasoning` view in sync.
-    pub fn with_thinking_blocks(mut self, blocks: Vec<ThinkingBlock>) -> Self {
-        self.reasoning = join_thinking_text(&blocks);
-        self.thinking_blocks = blocks;
-        self
-    }
     /// A system instruction.
     pub fn system(content: impl Into<Content>) -> Self {
         Self::new(Role::System, content)
@@ -170,17 +148,6 @@ pub struct ToolDefinition {
     pub parameters: serde_json::Value,
 }
 
-/// Join thinking block texts into the flat `reasoning` view.
-pub fn join_thinking_text(blocks: &[ThinkingBlock]) -> Option<String> {
-    let text = blocks
-        .iter()
-        .map(|b| b.text.as_str())
-        .filter(|t| !t.is_empty())
-        .collect::<Vec<_>>()
-        .join("");
-    if text.is_empty() { None } else { Some(text) }
-}
-
 /// A tool call requested by the model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -205,8 +172,7 @@ pub enum ToolChoice {
 /// How much chain-of-thought a reasoning model should spend.
 ///
 /// OpenAI-compatible servers expose this as `reasoning_effort`. Providers with
-/// no effort knob (Anthropic) map it onto a token budget via
-/// [`Reasoning::budget_for`].
+/// no effort knob map it onto a token budget via [`Reasoning::budget_for`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
@@ -229,15 +195,16 @@ impl ReasoningEffort {
     }
 }
 
-/// Smallest `budget_tokens` Anthropic accepts for extended thinking.
+/// Smallest token budget Scoville assigns when mapping an effort level onto
+/// a token budget.
 pub const MIN_THINKING_BUDGET: u32 = 1024;
 
 /// Thinking budget Scoville picks when a caller asks for an effort level on a
 /// provider that only speaks in token budgets.
 ///
-/// Anthropic has no effort knob, so an effort-only request would otherwise be
-/// dropped on the floor. These are Scoville's defaults, not Anthropic's —
-/// callers who care should set [`Reasoning::budget_tokens`] explicitly.
+/// A provider with no effort knob would otherwise drop an effort-only request
+/// on the floor. These are Scoville's defaults, not the provider's — callers
+/// who care should set [`Reasoning::budget_tokens`] explicitly.
 fn effort_budget(effort: ReasoningEffort) -> u32 {
     match effort {
         ReasoningEffort::Low => MIN_THINKING_BUDGET,
@@ -248,10 +215,9 @@ fn effort_budget(effort: ReasoningEffort) -> u32 {
 
 /// Requested chain-of-thought behavior.
 ///
-/// Both fields are optional because providers expose different knobs:
-/// OpenAI-compatible servers take `reasoning_effort`, Anthropic takes
-/// `thinking.budget_tokens`. Each provider uses the one it understands and
-/// ignores the other rather than failing the request.
+/// Both fields are optional because providers expose different knobs: some
+/// take `reasoning_effort`, others only a token budget. Each provider uses the
+/// one it understands and ignores the other rather than failing the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Reasoning {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -449,16 +415,16 @@ mod tests {
 
     #[test]
     fn budget_for_clamps_to_the_provider_minimum() {
-        // Anthropic rejects anything under 1024, so a small ask is raised
-        // rather than sent and rejected server-side.
+        // Budget-based providers reject anything under 1024, so a small ask
+        // is raised rather than sent and rejected server-side.
         assert_eq!(Reasoning::budget(7).budget_for(), Some(MIN_THINKING_BUDGET));
         assert_eq!(Reasoning::budget(4096).budget_for(), Some(4096));
     }
 
     #[test]
     fn effort_only_request_still_implies_a_budget() {
-        // The bug this prevents: an effort-only request on Anthropic used to
-        // ask for nothing, because Anthropic has no effort knob.
+        // The bug this prevents: an effort-only request on a provider with
+        // no effort knob used to ask for nothing.
         assert_eq!(Reasoning::low().budget_for(), Some(MIN_THINKING_BUDGET));
         let low = Reasoning::low().budget_for().expect("budget");
         let medium = Reasoning::medium().budget_for().expect("budget");
@@ -567,47 +533,10 @@ mod tests {
         assert_eq!(over.room_for(50), 0);
     }
 
-    /// A listing keeps what the provider said and takes the catalog only where
-    /// it was blank — the rule is per field, not per model.
-    #[test]
-    fn filling_limits_never_overrides_what_the_provider_reported() {
-        let limits = ModelLimits {
-            context_window: Some(200_000),
-            max_output_tokens: Some(64_000),
-        };
-
-        let mut blank = ModelInfo {
-            id: "m".into(),
-            ..model_info_defaults()
-        };
-        blank.fill_limits_from(&limits);
-        assert_eq!(blank.context_window, Some(200_000));
-        assert_eq!(blank.max_output_tokens, Some(64_000));
-
-        // A window the backend published survives a catalog that disagrees.
-        let mut reported = ModelInfo {
-            context_window: Some(123_456),
-            ..model_info_defaults()
-        };
-        reported.fill_limits_from(&limits);
-        assert_eq!(reported.context_window, Some(123_456));
-        // The ceiling was still blank, so it is still filled.
-        assert_eq!(reported.max_output_tokens, Some(64_000));
-
-        // An empty catalog entry changes nothing at all.
-        let mut untouched = ModelInfo {
-            id: "m".into(),
-            ..model_info_defaults()
-        };
-        let before = untouched.clone();
-        untouched.fill_limits_from(&ModelLimits::default());
-        assert_eq!(untouched, before);
-    }
-
     /// A snapshot written before `max_output_tokens` existed still loads.
     #[test]
     fn an_older_model_info_without_the_ceiling_still_deserializes() {
-        let legacy = r#"{"id":"claude-fable-5","context_window":1000000}"#;
+        let legacy = r#"{"id":"test-model","context_window":1000000}"#;
         let info: ModelInfo = serde_json::from_str(legacy).expect("legacy snapshot");
         assert_eq!(info.context_window, Some(1_000_000));
         assert_eq!(info.max_output_tokens, None);
@@ -615,18 +544,6 @@ mod tests {
         // And the absent ceiling is not written back out as `null`.
         let json = serde_json::to_string(&info).expect("serialize");
         assert!(!json.contains("max_output_tokens"), "{json}");
-    }
-
-    fn model_info_defaults() -> ModelInfo {
-        ModelInfo {
-            id: String::new(),
-            display_name: None,
-            context_window: None,
-            max_output_tokens: None,
-            capabilities: Vec::new(),
-            owned_by: None,
-            raw: None,
-        }
     }
 }
 
@@ -720,9 +637,10 @@ impl ModelLimits {
 
 /// How much of a model's context window one call occupies.
 ///
-/// Built from a [`Usage`] report and the window the catalog (or the harness)
-/// knows for that model. It answers the question a harness asks between turns —
-/// "how full is this conversation" — without re-deriving the arithmetic.
+/// Built from a [`Usage`] report and the window the harness knows for that
+/// model — a local server's configured context, say. It answers the question a
+/// harness asks between turns — "how full is this conversation" — without
+/// re-deriving the arithmetic.
 ///
 /// `used` is [`Usage::input_tokens`]: the whole prompt the provider read, cache
 /// hits included. The reply is *not* counted, because it has not been sent yet;
@@ -857,22 +775,6 @@ impl ChatResponse {
     }
 }
 
-/// Reattribute a response from a delegating provider so the harness sees the
-/// wrapper's id rather than the inner provider's.
-#[cfg(feature = "native-providers")]
-pub(crate) fn rebrand_response(response: &mut ChatResponse, id: &str) {
-    response.provider = id.to_owned();
-}
-
-/// Reattribute a delegated stream event in place; only the terminal `Done`
-/// event carries a response to rebrand.
-#[cfg(feature = "streaming")]
-pub(crate) fn rebrand_event(event: &mut StreamEvent, id: &str) {
-    if let StreamEvent::Done { response } = event {
-        response.provider = id.to_owned();
-    }
-}
-
 /// A streaming event.
 ///
 /// `Done` carries `ChatResponse` by value as part of the public API; boxing it
@@ -973,24 +875,6 @@ impl ModelInfo {
             owned_by: owned_by.map(str::to_owned),
             raw: None,
         }
-    }
-
-    /// Fill in limits the listing left blank from a catalog entry.
-    ///
-    /// The provider's own value always wins: this only fills gaps, so a backend
-    /// that reports a window is never overridden by a catalog that disagrees.
-    /// Both fields go through the same rule, which is the point of keeping it
-    /// here rather than in whichever caller happened to fill one of them.
-    pub(crate) fn fill_limits_from(&mut self, limits: &ModelLimits) {
-        fill_gap(&mut self.context_window, limits.context_window);
-        fill_gap(&mut self.max_output_tokens, limits.max_output_tokens);
-    }
-}
-
-/// Take `from` when `slot` is still empty, and leave `slot` alone otherwise.
-fn fill_gap(slot: &mut Option<u32>, from: Option<u32>) {
-    if slot.is_none() {
-        *slot = from;
     }
 }
 

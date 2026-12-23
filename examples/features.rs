@@ -1,36 +1,14 @@
-//! Demonstrates the optional `streaming`, `local`, and `copilot` features.
+//! Demonstrates the optional `streaming` and `local` features.
 //!
 //! Run with: `cargo run --features full --example features`
 
-use async_trait::async_trait;
 use futures_util::StreamExt;
 use scoville::{
     Client, Reasoning, Result, StreamEvent,
-    providers::{LocalBackend, LocalProfile, detect_copilot_cli, register_copilot_adapter},
-    types::{ChatRequest, ChatResponse, FinishReason, Message, Usage},
+    providers::{LocalBackend, LocalProfile},
+    types::{ChatRequest, Message},
 };
 use std::time::Duration;
-
-struct HarnessCopilotSession;
-
-#[async_trait]
-impl scoville::providers::CopilotSessionAdapter for HarnessCopilotSession {
-    async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
-        let prompt = request
-            .messages
-            .last()
-            .map(|m| m.content.text())
-            .unwrap_or_default();
-        Ok(ChatResponse {
-            provider: "copilot".to_owned(),
-            model: "copilot-native".to_owned(),
-            message: Message::assistant(format!("native adapter echo: {prompt}")),
-            finish_reason: Some(FinishReason::Stop),
-            usage: Usage::default(),
-            raw: None,
-        })
-    }
-}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -51,16 +29,12 @@ async fn main() -> Result<()> {
     );
     client.register_local(profile)?;
 
-    // `copilot`: CLI detection + native adapter wiring.
-    println!("copilot cli: {:?}", detect_copilot_cli(None));
-    register_copilot_adapter(&mut client, HarnessCopilotSession);
-
-    // `streaming`: stream from whichever provider is available. We ask for
-    // chain-of-thought so reasoning-capable providers emit `ReasoningDelta`
-    // ahead of the answer; providers without a reasoning knob ignore it.
+    // `streaming`: stream from the registered provider. We ask for
+    // chain-of-thought so reasoning-capable models emit `ReasoningDelta`
+    // ahead of the answer; models without a reasoning knob ignore it.
     let request =
         ChatRequest::new(vec![Message::user("Say hello briefly")]).reasoning(Reasoning::low());
-    match client.chat_stream(Some("copilot"), request.clone()).await {
+    match client.chat_stream(Some("llamacpp"), request).await {
         Ok(mut stream) => {
             while let Some(event) = stream.next().await {
                 match event? {

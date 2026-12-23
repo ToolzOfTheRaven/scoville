@@ -10,13 +10,12 @@
 //! wrote itself sits alongside the built-ins with no special case.
 
 use crate::{
-    catalog::{self, PricingSource, ResolvedPricing},
     cost::{CostGap, ModelPricing, UsageCost, calculate_cost},
     error::{Error, Result},
     provider::{
         AuthProvider, AuthStatus, InferenceProvider, LoginAction, LoginOptions, ProviderInfo,
     },
-    types::{ChatRequest, ChatResponse, ContextGauge, ModelInfo, ModelLimits},
+    types::{ChatRequest, ChatResponse, ModelInfo},
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -37,29 +36,6 @@ impl Client {
     /// Create an empty client.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Create a client preloaded with common providers from environment/config.
-    ///
-    /// - `anthropic`: always registered (uses `ANTHROPIC_API_KEY` or Claude Code CLI credentials)
-    /// - `openrouter`: uses `OPENROUTER_API_KEY` when present
-    /// - `copilot`: always registered in CLI mode (`copilot login` / `COPILOT_GITHUB_TOKEN`)
-    #[cfg(feature = "native-providers")]
-    pub fn from_env() -> Result<Self> {
-        let mut client = Self::new();
-        // Anthropic is always registered so auth_status/login hooks are available
-        // even before the user signs in with `claude auth login`.
-        let anthropic = crate::providers::AnthropicProvider::from_env()?;
-        client.register_auth_provider(anthropic);
-        // OpenRouter
-        if std::env::var("OPENROUTER_API_KEY").is_ok() {
-            let p = crate::providers::OpenRouterProvider::from_env()?;
-            client.register_auth_provider(p);
-        }
-        // Copilot CLI mode reports status and can import CLI credentials on login.
-        let copilot = crate::providers::CopilotProvider::from_env()?;
-        client.register_auth_provider(copilot);
-        Ok(client)
     }
 
     /// Register an inference provider.
@@ -93,10 +69,9 @@ impl Client {
 
     /// Register a price list for one (provider, model) pair.
     ///
-    /// This overrides the bundled catalog, so a harness can pin a negotiated
-    /// rate or price a local proxy without editing catalog data. Pairs neither
-    /// registered nor covered by [`crate::catalog`] honestly yield `None` from
-    /// [`Self::estimate_cost`].
+    /// Local servers have no per-token price to report, so this is how a harness
+    /// pins a negotiated rate or prices a proxy in electricity cost. Pairs
+    /// nobody registered honestly yield `None` from [`Self::estimate_cost`].
     pub fn register_pricing(
         &mut self,
         provider: impl Into<String>,
@@ -147,17 +122,11 @@ impl Client {
 
     /// Get a provider by id or the default provider.
     pub fn provider_or_default(&self, id: Option<&str>) -> Result<Arc<dyn InferenceProvider>> {
-        self.provider(&self.provider_id_or_default(id)?)
-    }
-
-    /// The id a caller named, or the default provider's.
-    ///
-    /// Returned as a `String` because callers that act on the listing — filling
-    /// in catalog limits, say — need the id, not just the provider behind it.
-    fn provider_id_or_default(&self, id: Option<&str>) -> Result<String> {
-        id.map(str::to_owned)
+        let id = id
+            .map(str::to_owned)
             .or_else(|| self.default_provider.clone())
-            .ok_or_else(|| Error::Config("no provider registered".to_owned()))
+            .ok_or_else(|| Error::Config("no provider registered".to_owned()))?;
+        self.provider(&id)
     }
 
     /// Provider metadata for UIs.
@@ -166,13 +135,8 @@ impl Client {
     }
 
     /// List models for a provider (or default).
-    ///
-    /// Models the provider lists without a context window get the catalog's, so
-    /// a picker has a number to show when the backend has none.
     pub async fn list_models(&self, provider: Option<&str>) -> Result<Vec<ModelInfo>> {
-        let id = self.provider_id_or_default(provider)?;
-        let models = self.provider(&id)?.list_models().await?;
-        Ok(self.with_catalog_limits(&id, models))
+        self.provider_or_default(provider)?.list_models().await
     }
 
     /// List models from all providers. Errors are returned per-provider.
@@ -180,10 +144,7 @@ impl Client {
         let mut out = Vec::new();
         for (id, provider) in &self.providers {
             let models = provider.list_models().await;
-            out.push((
-                id.clone(),
-                models.map(|models| self.with_catalog_limits(id, models)),
-            ));
+            out.push((id.clone(), models));
         }
         out
     }
@@ -205,27 +166,25 @@ impl Client {
             .await
     }
 
-    /// Estimated cost of a chat response in USD, if pricing is known for its
-    /// (provider, model) pair and the response reports tokens.
+    /// Estimated cost of a chat response in USD, if pricing is registered for
+    /// its (provider, model) pair and the response reports tokens.
     /// `None` otherwise — never a guessed number.
     ///
     /// The caller does not name a model: the response already carries the
     /// provider and model it came back from, so resolution is automatic.
-    /// Registered pricing wins, then the bundled catalog. See
-    /// [`Self::resolve_pricing`] to ask which supplied the rates.
+    /// Local servers have no price to report, so registering rates with
+    /// [`Self::register_pricing`] is the normal path, not a workaround.
     ///
     /// When this returns `None`, [`Self::cost_gap`] says why.
     pub fn estimate_cost(&self, response: &ChatResponse) -> Option<UsageCost> {
-        let pricing = self
-            .resolve_pricing(&response.provider, &response.model)?
-            .pricing;
+        let pricing = self.resolve_pricing(&response.provider, &response.model)?;
         calculate_cost(&pricing, &response.usage)
     }
 
     /// Why [`Self::estimate_cost`] returned `None`, or `None` when it did not.
     ///
     /// The two ways a call goes unpriced want different responses: an
-    /// [`CostGap::UnpricedModel`] is a catalog gap worth filing, while a
+    /// [`CostGap::UnpricedModel`] is a model nobody registered, while a
     /// [`CostGap::NoTokensReported`] is this provider staying quiet about tokens
     /// on this response. Collapsing both into `None` hides which one you have.
     pub fn cost_gap(&self, response: &ChatResponse) -> Option<CostGap> {
@@ -235,72 +194,21 @@ impl Client {
                 model: response.model.clone(),
             });
         };
-        calculate_cost(&pricing.pricing, &response.usage)
+        calculate_cost(&pricing, &response.usage)
             .is_none()
             .then_some(CostGap::NoTokensReported)
     }
 
-    /// Resolve pricing for a (provider, model) pair without costing anything.
+    /// Resolve the registered pricing for a (provider, model) pair without
+    /// costing anything.
     ///
-    /// Registered pricing takes precedence over the catalog. `None` when neither
-    /// knows the pair — scoville never invents a price for an unknown model.
-    pub fn resolve_pricing(&self, provider: &str, model: &str) -> Option<ResolvedPricing> {
-        // No `?` here: an unregistered provider must still reach the catalog.
-        let registered = self
-            .pricing
+    /// `None` when nobody registered the pair — scoville never invents a price
+    /// for an unknown model.
+    pub fn resolve_pricing(&self, provider: &str, model: &str) -> Option<ModelPricing> {
+        self.pricing
             .get(provider)
-            .and_then(|models| models.get(model));
-        if let Some(pricing) = registered {
-            return Some(ResolvedPricing {
-                pricing: pricing.clone(),
-                source: PricingSource::Registered,
-            });
-        }
-        catalog::lookup(provider, model).map(|pricing| ResolvedPricing {
-            pricing,
-            source: PricingSource::Catalog,
-        })
-    }
-
-    /// Context limits the catalog publishes for a (provider, model) pair.
-    ///
-    /// `None` when the pair is unknown or the source lists no limits. A harness
-    /// that knows better — a local server's configured window, say — builds a
-    /// [`ContextGauge`] from its own number instead.
-    pub fn model_limits(&self, provider: &str, model: &str) -> Option<ModelLimits> {
-        catalog::limits(provider, model)
-    }
-
-    /// How much of the model's context window a response occupied.
-    ///
-    /// The window comes from the catalog for the response's own provider and
-    /// model, so — like [`Self::estimate_cost`] — the caller names nothing.
-    /// `None` when the catalog publishes no window for that model, or when the
-    /// response reported no input tokens at all.
-    ///
-    /// [`Self::cost_gap`] is the cost-side analogue: both answers degrade to
-    /// `None` rather than inventing a number.
-    pub fn context_gauge(&self, response: &ChatResponse) -> Option<ContextGauge> {
-        let limits = self
-            .model_limits(&response.provider, &response.model)?
-            .context_window?;
-        ContextGauge::new(limits, &response.usage)
-    }
-
-    /// Fill in catalog context limits for models the provider listed without them.
-    ///
-    /// A provider's own number wins: this only fills gaps, so a backend that
-    /// reports a window is never overridden by a catalog that disagrees.
-    fn with_catalog_limits(&self, provider: &str, models: Vec<ModelInfo>) -> Vec<ModelInfo> {
-        models
-            .into_iter()
-            .map(|mut info| {
-                if let Some(limits) = self.model_limits(provider, &info.id) {
-                    info.fill_limits_from(&limits);
-                }
-                info
-            })
-            .collect()
+            .and_then(|models| models.get(model))
+            .cloned()
     }
 
     /// Query auth status for a provider that supports it.
@@ -333,11 +241,7 @@ impl Client {
         for (id, provider) in &self.providers {
             models.insert(
                 id.clone(),
-                provider
-                    .list_models()
-                    .await
-                    .map_err(|e| e.to_string())
-                    .map(|models| self.with_catalog_limits(id, models)),
+                provider.list_models().await.map_err(|e| e.to_string()),
             );
         }
         let mut auth = BTreeMap::new();
@@ -438,41 +342,16 @@ mod tests {
         assert_eq!(client.estimate_cost(&unpriced), None);
     }
 
-    #[test]
-    fn catalog_prices_a_response_without_any_registration() {
-        let client = Client::new();
-        let response = ChatResponse {
-            provider: "anthropic".into(),
-            model: "claude-haiku-4-5".into(),
-            message: Message::assistant("ok"),
-            finish_reason: Some(FinishReason::Stop),
-            usage: Usage {
-                prompt_tokens: Some(1_000_000),
-                completion_tokens: Some(0),
-                total_tokens: Some(1_000_000),
-                cache_read_tokens: None,
-                cache_write_tokens: None,
-            },
-            raw: None,
-        };
-        let resolved = client
-            .resolve_pricing("anthropic", "claude-haiku-4-5")
-            .expect("catalog pricing");
-        assert_eq!(resolved.source, PricingSource::Catalog);
-
-        let cost = client.estimate_cost(&response).expect("cost");
-        assert!((cost.total - 1.0).abs() < 1e-12, "got {}", cost.total);
-    }
-
-    /// The two ways a call goes unpriced are different problems: a catalog gap
-    /// versus a provider that stayed quiet about tokens. `cost_gap` must tell
-    /// them apart instead of collapsing both into `None`.
+    /// The two ways a call goes unpriced are different problems: a model nobody
+    /// registered versus a provider that stayed quiet about tokens. `cost_gap`
+    /// must tell them apart instead of collapsing both into `None`.
     #[test]
     fn cost_gap_distinguishes_an_unpriced_model_from_silent_tokens() {
-        let client = Client::new();
+        let mut client = Client::new();
+        client.register_pricing("dummy", "priced-model", ModelPricing::new(3.0, 15.0));
         let mut response = ChatResponse {
-            provider: "anthropic".into(),
-            model: "claude-haiku-4-5".into(),
+            provider: "dummy".into(),
+            model: "priced-model".into(),
             message: Message::assistant("ok"),
             finish_reason: Some(FinishReason::Stop),
             usage: Usage::default(),
@@ -482,89 +361,55 @@ mod tests {
         // Priced model, no tokens: nothing to multiply, and it says so.
         assert_eq!(client.cost_gap(&response), Some(CostGap::NoTokensReported));
 
-        // Same silent response, model nobody prices: a catalog gap.
-        response.model = "not-in-the-catalog".into();
+        // Same silent response, model nobody priced: an unregistered gap.
+        response.model = "not-registered".into();
         assert_eq!(
             client.cost_gap(&response),
             Some(CostGap::UnpricedModel {
-                provider: "anthropic".into(),
-                model: "not-in-the-catalog".into(),
+                provider: "dummy".into(),
+                model: "not-registered".into(),
             })
         );
 
         // Tokens arrive: no gap at all.
-        response.model = "claude-haiku-4-5".into();
+        response.model = "priced-model".into();
         response.usage.prompt_tokens = Some(1_000);
         assert_eq!(client.cost_gap(&response), None);
         assert!(client.estimate_cost(&response).is_some());
     }
 
     #[test]
-    fn registered_pricing_overrides_the_catalog() {
+    fn resolve_pricing_returns_registered_rates() {
         let mut client = Client::new();
-        client.register_pricing("anthropic", "claude-haiku-4-5", ModelPricing::new(7.0, 7.0));
-        let resolved = client
-            .resolve_pricing("anthropic", "claude-haiku-4-5")
+        client.register_pricing("dummy", "dummy-model", ModelPricing::new(7.0, 7.0));
+        let pricing = client
+            .resolve_pricing("dummy", "dummy-model")
             .expect("registered pricing");
-        assert_eq!(resolved.source, PricingSource::Registered);
-        assert_eq!(resolved.pricing.input, 7.0);
+        assert_eq!(pricing.input, 7.0);
     }
 
     #[test]
     fn unpriced_local_provider_still_costs_nothing() {
         let client = Client::new();
-        // Local backends have no catalog entry: honesty over a convenient zero.
+        // Local backends ship unpriced: honesty over a convenient zero.
         assert_eq!(client.resolve_pricing("ollama", "llama3"), None);
-        assert_eq!(client.model_limits("ollama", "llama3"), None);
     }
 
-    /// The gauge reads the window out of the catalog for the response's own
-    /// model, so a harness measures context occupancy without naming anything.
-    #[test]
-    fn context_gauge_comes_from_the_catalog_without_setup() {
-        let client = Client::new();
-        let response = ChatResponse {
-            provider: "anthropic".into(),
-            model: "claude-fable-5".into(),
-            message: Message::assistant("ok"),
-            finish_reason: Some(FinishReason::Stop),
-            usage: Usage {
-                prompt_tokens: Some(250_000),
-                cache_read_tokens: Some(750_000),
-                ..Usage::default()
-            },
-            raw: None,
-        };
-
-        let gauge = client.context_gauge(&response).expect("gauge");
-        assert_eq!(gauge.window(), 1_000_000);
-        // Cached tokens occupy the window even though they bill at a discount.
-        assert_eq!(gauge.used(), 1_000_000);
-        assert!((gauge.fraction() - 1.0).abs() < 1e-12);
-
-        // A model the catalog does not know has no window to measure against.
-        let unknown = ChatResponse {
-            model: "not-in-the-catalog".into(),
-            ..response
-        };
-        assert_eq!(client.context_gauge(&unknown), None);
-    }
-
-    /// Listings get the catalog's window only where the provider left a gap: a
-    /// backend that reports its own number is never overridden.
+    /// Listings pass through untouched: the client never rewrites what a
+    /// backend said, so a blank window stays blank instead of being guessed.
     #[tokio::test]
-    async fn listings_fill_gaps_but_keep_what_the_provider_said() {
+    async fn listings_pass_through_without_guessing() {
         struct Listing;
 
         #[async_trait]
         impl InferenceProvider for Listing {
             fn id(&self) -> &str {
-                "anthropic"
+                "listing"
             }
             async fn list_models(&self) -> Result<Vec<ModelInfo>> {
                 Ok(vec![
                     ModelInfo {
-                        id: "claude-fable-5".into(),
+                        id: "blank-model".into(),
                         display_name: None,
                         context_window: None,
                         max_output_tokens: None,
@@ -573,7 +418,7 @@ mod tests {
                         raw: None,
                     },
                     ModelInfo {
-                        id: "claude-haiku-4-5".into(),
+                        id: "reported-model".into(),
                         display_name: None,
                         context_window: Some(123_456),
                         max_output_tokens: None,
@@ -592,13 +437,11 @@ mod tests {
         client.register_provider(Listing);
         let models = client.list_models(None).await.expect("models");
 
-        // A blank window comes from the catalog, and so does the output ceiling.
-        assert_eq!(models[0].context_window, Some(1_000_000));
-        assert_eq!(models[0].max_output_tokens, Some(128_000));
-        // The provider's own window wins over the catalog's 200_000, while its
-        // blank ceiling is still filled — the rule is per field, not per model.
+        // What the backend said, exactly — nothing filled in, nothing guessed.
+        assert_eq!(models[0].context_window, None);
+        assert_eq!(models[0].max_output_tokens, None);
         assert_eq!(models[1].context_window, Some(123_456));
-        assert_eq!(models[1].max_output_tokens, Some(64_000));
+        assert_eq!(models[1].max_output_tokens, None);
     }
 }
 

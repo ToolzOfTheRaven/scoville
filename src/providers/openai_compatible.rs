@@ -1,9 +1,9 @@
 //! The OpenAI chat completions wire protocol, and the provider that speaks it.
 //!
-//! Everything that is not OpenAI-shaped lives elsewhere: Copilot and OpenRouter
-//! wrap this provider and adjust its config, while `local` probes servers for
-//! health. What is here is the shared dialect — request building, SSE folding,
-//! and the response parsing every compatible server agrees on.
+//! Everything that is not OpenAI-shaped lives elsewhere: `local` probes servers
+//! for health and registers them as this provider. What is here is the shared
+//! dialect — request building, SSE folding, and the response parsing every
+//! compatible server agrees on.
 
 use super::http;
 use crate::redact::redacted_debug;
@@ -41,7 +41,7 @@ pub struct OpenAiCompatibleConfig {
     pub api_key: Option<String>,
     /// Optional default model.
     pub default_model: Option<String>,
-    /// Extra headers to send (e.g. OpenRouter referer headers).
+    /// Extra headers to send with every request.
     #[serde(default, skip_serializing)]
     pub extra_headers: BTreeMap<String, String>,
     /// Optional auth hint shown to harness UIs.

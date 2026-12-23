@@ -154,13 +154,12 @@ where
 
 /// Rebuilds one `ChatResponse` from the deltas of a streamed reply.
 ///
-/// Both streaming providers map their wire protocol onto the same unified
+/// Streaming providers map their wire protocol onto the same unified
 /// [`StreamEvent`] vocabulary, so the accumulation tail — text, reasoning,
 /// index-keyed tool calls, model, finish reason, last raw payload — is the
-/// same on both sides. The per-provider *event mapping* stays in the provider,
-/// and so does any assembly that genuinely differs: usage parsing (Anthropic
-/// merges `input_tokens`/`output_tokens` across events, OpenAI replaces
-/// wholesale), Anthropic's thinking blocks (applied on the finished response),
+/// same everywhere. The per-provider *event mapping* stays in the provider,
+/// and so does any assembly that genuinely differs: usage parsing (some
+/// providers merge token counters across events, others replace wholesale)
 /// and the warnings channel. That split is why `finish` takes `usage` instead
 /// of guessing at it.
 #[derive(Debug, Default)]
@@ -370,7 +369,7 @@ mod tests {
     fn accumulator_keeps_reasoning_none_and_uses_the_stream_model() {
         let mut acc = StreamAccumulator::default();
         acc.push_text("hi");
-        acc.model = Some("claude-x".to_owned());
+        acc.model = Some("test-model".to_owned());
 
         let resp = acc.finish(
             "test",
@@ -383,7 +382,7 @@ mod tests {
             },
         );
         assert_eq!(resp.message.reasoning, None);
-        assert_eq!(resp.model, "claude-x");
+        assert_eq!(resp.model, "test-model");
         assert!(resp.message.tool_calls.is_empty());
         assert_eq!(resp.usage.total_tokens, Some(5));
     }

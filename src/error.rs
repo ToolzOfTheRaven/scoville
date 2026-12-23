@@ -3,7 +3,8 @@
 //! A harness matching on [`enum@Error`] should not need to know which provider
 //! failed: the variants describe the *kind* of failure — missing
 //! configuration, a rejected request, an auth problem, a transport fault — so
-//! handling is the same whether the call went to Anthropic or a local server.
+//! handling is the same whether the call went to a built-in provider or a
+//! custom one.
 //!
 //! Provider-specific detail lives in the variant's message and in the raw
 //! response, not in a per-provider error hierarchy.
@@ -145,7 +146,7 @@ pub(crate) fn json_message(raw: &serde_json::Value, keys: &[&str]) -> Option<Str
 
 /// Char-safe prefix of `s`, at most `max_chars` characters long — never
 /// panics on multi-byte boundaries the way a byte slice would.
-#[cfg(feature = "native-providers")]
+#[cfg(feature = "local")]
 pub(crate) fn truncate_str(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
@@ -226,6 +227,7 @@ mod tests {
         assert_eq!(json_message(&json!({}), &["error"]), None);
     }
 
+    #[cfg(feature = "local")]
     #[test]
     fn truncate_str_respects_char_boundaries() {
         // A byte-slice take here would panic mid-`é`; chars never do.

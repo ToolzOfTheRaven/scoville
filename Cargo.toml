@@ -1,38 +1,39 @@
 [package]
 name = "scoville"
-version = "0.1.0-alpha.7"
+version = "0.1.8"
 edition = "2024"
-description = "Scoville: one spicy common API for AI inference providers (Anthropic, OpenRouter, Copilot, llama.cpp, Strata, and OpenAI-compatible local servers)."
+description = "Scoville: one spicy common API for local AI inference (llama.cpp, Strata, Ollama, LM Studio, vLLM, and any OpenAI-compatible server)."
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/ToolzOfTheRaven/scoville"
-keywords = ["ai", "llm", "inference", "anthropic", "openrouter"]
+keywords = ["ai", "llm", "inference", "local", "openai"]
 categories = ["api-bindings", "asynchronous"]
 
 # docs.rs builds with every feature enabled, so the published API docs show the
-# whole surface (streaming, local, copilot) instead of only the default set.
+# whole surface (streaming, local) instead of only the default set.
 [package.metadata.docs.rs]
 all-features = true
 
 [features]
 default = ["native-providers"]
-# Built-in providers implemented via reqwest (OpenAI-compatible, Anthropic, OpenRouter, Copilot).
-native-providers = ["dep:reqwest", "dep:sha2", "dep:base64", "dep:getrandom"]
+# Built-in providers implemented via reqwest (OpenAI-compatible).
+native-providers = ["dep:reqwest"]
 # SSE streaming for built-in providers + Client::chat_stream.
 streaming = ["native-providers", "reqwest/stream", "dep:futures-core", "dep:futures-util", "dep:async-stream"]
 # Local server profiles, health checks, readiness waiting and discovery.
-local = ["native-providers"]
-# Native Copilot CLI detection + CopilotSessionAdapter wiring for copilot-sdk integrations.
-copilot = []
+# Also pulls tokio: the readiness polling loop in `local.rs` needs `time` + `spawn`.
+local = ["native-providers", "dep:tokio"]
 # Everything in one feature.
-full = ["native-providers", "streaming", "local", "copilot"]
+full = ["native-providers", "streaming", "local"]
 
 [dependencies]
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["rt", "macros", "time", "sync", "process", "io-util", "net"] }
+# Optional: only `local` uses tokio directly (readiness polling). Tests get
+# their own dev-dependency entry with the runtime/server features they need.
+tokio = { version = "1", features = ["rt", "time"], optional = true }
 url = "2"
 bytes = "1"
 
@@ -40,11 +41,6 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 futures-core = { version = "0.3", optional = true }
 futures-util = { version = "0.3", optional = true }
 async-stream = { version = "0.3", optional = true }
-# PKCE (S256) for the browser OAuth flows: hash the verifier, encode it, and
-# seed it from the OS. All three are behind `native-providers` like reqwest.
-sha2 = { version = "0.10", optional = true }
-base64 = { version = "0.22", optional = true }
-getrandom = { version = "0.2", optional = true }
 
 [dev-dependencies]
 # `net` for the hand-rolled TCP test servers. Declared rather than inherited
@@ -76,13 +72,3 @@ required-features = ["streaming"]
 name = "integration_local"
 path = "tests/integration_local.rs"
 required-features = ["local"]
-
-[[test]]
-name = "integration_copilot"
-path = "tests/integration_copilot.rs"
-required-features = ["copilot", "native-providers"]
-
-[[test]]
-name = "integration_copilot_auth"
-path = "tests/integration_copilot_auth.rs"
-required-features = ["copilot", "native-providers"]
