@@ -1,3 +1,14 @@
+//! [`Client`]: the registry a harness holds one of.
+//!
+//! The client owns the registered providers and their credentials, and is the
+//! entry point for sending a [`ChatRequest`] without naming a backend. It also
+//! answers what a registry can: which models exist, who is signed in, and what
+//! a call cost — [`Client::estimate_cost`] resolves provider and model from the
+//! response itself, so cost tracking does not depend on the caller wiring it up.
+//!
+//! Providers are held as `Arc<dyn InferenceProvider>`, so a backend a harness
+//! wrote itself sits alongside the built-ins with no special case.
+
 use crate::{
     catalog::{self, PricingSource, ResolvedPricing},
     cost::{CostGap, ModelPricing, UsageCost, calculate_cost},

@@ -1,3 +1,14 @@
+//! The two traits a backend implements to join Scoville.
+//!
+//! [`InferenceProvider`] is the send-a-request half: list models and run a
+//! [`ChatRequest`]. [`AuthProvider`] is the credential half: report status and
+//! drive a login flow. They are separate on purpose, because plenty of
+//! backends can infer with an environment key but have no interactive sign-in
+//! to offer, and a harness should not have to pretend otherwise.
+//!
+//! Implementing these is how you wrap an SDK Scoville does not ship — the
+//! crate talks to your type through these traits and never reaches past them.
+
 use crate::{
     error::Result,
     types::{ChatRequest, ChatResponse, ModelInfo},
@@ -121,13 +132,25 @@ impl AuthStatus {
     }
 }
 
+/// Whether a provider has usable credentials.
+///
+/// The variants split on *who is at fault*, which is what a harness needs in
+/// order to decide whether to prompt for a login.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthState {
+    /// No credential is present; a login flow would help.
     LoggedOut,
+    /// A credential is present and believed usable.
     LoggedIn,
+    /// A credential was present but has expired; refreshing is the fix.
     Expired,
+    /// The provider cannot tell. Used when a check is inconclusive rather
+    /// than negative — a CLI that exists but whose sign-in state is not
+    /// readable, for instance. Not the same as logged out.
     Unknown,
+    /// The provider works without credentials, such as an unauthenticated
+    /// local server. Nothing to log into.
     NotRequired,
 }
 

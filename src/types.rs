@@ -1,3 +1,16 @@
+//! The unified data model every provider speaks.
+//!
+//! A harness builds a [`ChatRequest`] from these types and reads a
+//! [`ChatResponse`] back, whatever backend is behind it. The point of the
+//! model is the overlap between providers: roles, tool calls, reasoning and
+//! usage all have a shape here that Anthropic, OpenRouter, Copilot and the
+//! OpenAI-compatible servers can each map onto without losing meaning.
+//!
+//! Where providers genuinely differ, the difference is kept rather than
+//! flattened away — `Content` can stay structured instead of collapsing to a
+//! string, and `ChatResponse::raw` keeps the provider's own JSON so nothing is
+//! unrecoverable.
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -22,6 +35,13 @@ pub enum Content {
 }
 
 impl Content {
+    /// The text of this content, with everything that is not text discarded.
+    ///
+    /// `Parts` are flattened by joining their `Text` parts with newlines; image
+    /// parts and anything else are dropped, not rendered as a placeholder. This
+    /// is the right call for a provider that accepts only plain text, but it is
+    /// lossy: reaching for `.text()` on content carrying an image yields the
+    /// prose around it and nothing of the picture.
     pub fn text(&self) -> String {
         match self {
             Content::Text(s) => s.clone(),

@@ -1,3 +1,13 @@
+//! One error type for every failure the crate can produce.
+//!
+//! A harness matching on [`enum@Error`] should not need to know which provider
+//! failed: the variants describe the *kind* of failure — missing
+//! configuration, a rejected request, an auth problem, a transport fault — so
+//! handling is the same whether the call went to Anthropic or a local server.
+//!
+//! Provider-specific detail lives in the variant's message and in the raw
+//! response, not in a per-provider error hierarchy.
+
 use thiserror::Error;
 
 /// Result type used by the crate.
