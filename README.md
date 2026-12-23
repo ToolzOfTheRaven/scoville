@@ -56,12 +56,10 @@ Scoville provides a stable, harness-friendly abstraction:
 
 ## Installation
 
-Available on [crates.io](https://crates.io/crates/scoville). Add Scoville to your `Cargo.toml`:
+Available on [crates.io](https://crates.io/crates/scoville). Run the following Cargo command in your project directory:
 
-```toml
-[dependencies]
-scoville = "0.1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+```bash
+cargo add scoville
 ```
 
 ### Feature Flags
