@@ -659,11 +659,7 @@ impl AnthropicProvider {
             use futures_util::StreamExt;
 
             let mut events = events;
-            let mut acc = crate::streaming::StreamAccumulator::default();
-            acc.model = Some(fallback_model);
-            let mut thinking_blocks: Vec<crate::types::ThinkingBlock> = Vec::new();
-            let mut input_tokens: Option<u32> = None;
-            let mut output_tokens: Option<u32> = None;
+            let mut state = AnthropicStreamState::new(fallback_model);
 
             while let Some(event) = events.next().await {
                 let event = event?;
@@ -679,7 +675,7 @@ impl AnthropicProvider {
                         return;
                     }
                 };
-                acc.raw = Some(payload.clone());
+                state.record_raw(&payload);
 
                 let event_type = event
                     .event
@@ -687,145 +683,249 @@ impl AnthropicProvider {
                     .or_else(|| payload.get("type").and_then(|v| v.as_str()))
                     .unwrap_or("");
 
-                if event_type == "error" || payload.get("error").is_some() {
-                    let message = crate::error::json_message(&payload, &["error"])
-                        .unwrap_or_else(|| "unknown Anthropic stream error".to_owned());
+                if let Some(message) = stream_error_message(event_type, &payload) {
                     yield crate::types::StreamEvent::Error { message };
                     return;
                 }
-
-                match event_type {
-                    "message_start" => {
-                        if let Some(msg) = payload.get("message") {
-                            if let Some(m) = msg.get("model").and_then(|v| v.as_str()) {
-                                acc.model = Some(m.to_owned());
-                            }
-                            if let Some(u) = msg.get("usage") {
-                                input_tokens = u.get("input_tokens").and_then(|v| v.as_u64()).map(|v| v as u32);
-                                output_tokens = u.get("output_tokens").and_then(|v| v.as_u64()).map(|v| v as u32);
-                                yield crate::types::StreamEvent::Metadata { value: u.clone() };
-                            }
-                        }
-                    }
-                    "content_block_start" => {
-                        let index = payload.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                        if let Some(block) = payload.get("content_block") {
-                            match block.get("type").and_then(|v| v.as_str()) {
-                                Some("tool_use") => {
-                                    let id = block.get("id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-                                    let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-                                    acc.push_tool_call(index, Some(&id), Some(&name), "");
-                                    yield crate::types::StreamEvent::ToolCallDelta {
-                                        index,
-                                        id: Some(id),
-                                        name: Some(name),
-                                        arguments_delta: String::new(),
-                                    };
-                                }
-                                Some("thinking") => {
-                                    let thinking = block.get("thinking").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-                                    let signature = block.get("signature").and_then(|v| v.as_str()).map(|s| s.to_owned());
-                                    if !thinking.is_empty() {
-                                        acc.push_reasoning(&thinking);
-                                    }
-                                    thinking_blocks.push(crate::types::ThinkingBlock { text: thinking, signature });
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    "content_block_delta" => {
-                        if let Some(delta) = payload.get("delta") {
-                            match delta.get("type").and_then(|v| v.as_str()) {
-                                Some("text_delta") => {
-                                    if let Some(s) = delta.get("text").and_then(|v| v.as_str())
-                                        && !s.is_empty() {
-                                            acc.push_text(s);
-                                            yield crate::types::StreamEvent::TextDelta { delta: s.to_owned() };
-                                        }
-                                }
-                                Some("thinking_delta") => {
-                                    if let Some(s) = delta.get("thinking").and_then(|v| v.as_str())
-                                        && !s.is_empty()
-                                    {
-                                        acc.push_reasoning(s);
-                                        // also append to current thinking block if any
-                                        if let Some(block) = thinking_blocks.last_mut() {
-                                            block.text.push_str(s);
-                                        }
-                                        yield crate::types::StreamEvent::ReasoningDelta {
-                                            delta: s.to_owned(),
-                                        };
-                                    }
-                                }
-                                Some("signature_delta") => {
-                                    if let Some(sig) = delta.get("signature").and_then(|v| v.as_str())
-                                        && !sig.is_empty()
-                                        && let Some(block) = thinking_blocks.last_mut()
-                                    {
-                                        match &mut block.signature {
-                                            Some(existing) => existing.push_str(sig),
-                                            None => block.signature = Some(sig.to_owned()),
-                                        }
-                                    }
-                                }
-                                Some("input_json_delta") => {
-                                    let index = payload.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                                    if let Some(partial) = delta.get("partial_json").and_then(|v| v.as_str())
-                                        && !partial.is_empty() {
-                                            acc.push_tool_call(index, None, None, partial);
-                                            yield crate::types::StreamEvent::ToolCallDelta {
-                                                index,
-                                                id: None,
-                                                name: None,
-                                                arguments_delta: partial.to_owned(),
-                                            };
-                                        }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    "message_delta" => {
-                        if let Some(d) = payload.get("delta")
-                            && let Some(reason) = d.get("stop_reason").and_then(|v| v.as_str()) {
-                                acc.finish_reason = Some(match reason {
-                                    "end_turn" | "stop_sequence" => crate::types::FinishReason::Stop,
-                                    "max_tokens" => crate::types::FinishReason::Length,
-                                    "tool_use" => crate::types::FinishReason::ToolCalls,
-                                    _ => crate::types::FinishReason::Unknown,
-                                });
-                            }
-                        if let Some(u) = payload.get("usage") {
-                            if let Some(v) = u.get("output_tokens").and_then(|v| v.as_u64()) {
-                                output_tokens = Some(v as u32);
-                            }
-                            yield crate::types::StreamEvent::Metadata { value: u.clone() };
-                        }
-                    }
-                    _ => {}
+                if let Some(stream_event) = state.apply(event_type, &payload) {
+                    yield stream_event;
                 }
             }
 
-            let usage = Usage {
-                prompt_tokens: input_tokens,
-                completion_tokens: output_tokens,
-                total_tokens: match (input_tokens, output_tokens) {
-                    (Some(a), Some(b)) => Some(a + b),
-                    _ => None,
-                },
-                cache_read_tokens: None,
-                cache_write_tokens: None,
-            };
-            let mut response = acc.finish("anthropic", usage);
-            if !thinking_blocks.is_empty() {
-                response.message.reasoning = crate::types::join_thinking_text(&thinking_blocks);
-                response.message.thinking_blocks = thinking_blocks;
-            }
             yield crate::types::StreamEvent::Done {
-                response: response.with_warnings(warnings),
+                response: state.into_response(warnings),
             };
         }))
+    }
+}
+
+/// Anthropic's stop vocabulary, shared by the streaming and non-streaming
+/// paths so a new reason cannot be taught to one and forgotten in the other.
+fn finish_reason_for_stop(reason: &str) -> FinishReason {
+    match reason {
+        "end_turn" | "stop_sequence" => FinishReason::Stop,
+        "max_tokens" => FinishReason::Length,
+        "tool_use" => FinishReason::ToolCalls,
+        _ => FinishReason::Unknown,
+    }
+}
+
+/// Field accessors for the SSE payloads, so a handler reads as the wire
+/// concept rather than a chain of `and_then(|v| v.as_*)`.
+#[cfg(feature = "streaming")]
+fn string_field(value: &serde_json::Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[cfg(feature = "streaming")]
+fn u32_field(value: &serde_json::Value, key: &str) -> Option<u32> {
+    value.get(key).and_then(|v| v.as_u64()).map(|v| v as u32)
+}
+
+#[cfg(feature = "streaming")]
+fn block_index(payload: &serde_json::Value) -> usize {
+    payload.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize
+}
+
+/// An `error` event, or any payload carrying an `error` object, ends the stream.
+#[cfg(feature = "streaming")]
+fn stream_error_message(event_type: &str, payload: &serde_json::Value) -> Option<String> {
+    if event_type != "error" && payload.get("error").is_none() {
+        return None;
+    }
+    Some(
+        crate::error::json_message(payload, &["error"])
+            .unwrap_or_else(|| "unknown Anthropic stream error".to_owned()),
+    )
+}
+
+/// State carried across one Anthropic SSE stream.
+///
+/// Extracted from `stream_response` so every wire event has a small named
+/// handler instead of one long `match` sharing a dozen mutable locals.
+#[cfg(feature = "streaming")]
+#[derive(Default)]
+struct AnthropicStreamState {
+    acc: crate::streaming::StreamAccumulator,
+    thinking_blocks: Vec<crate::types::ThinkingBlock>,
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
+}
+
+#[cfg(feature = "streaming")]
+impl AnthropicStreamState {
+    fn new(fallback_model: String) -> Self {
+        let mut state = Self::default();
+        state.acc.model = Some(fallback_model);
+        state
+    }
+
+    fn record_raw(&mut self, payload: &serde_json::Value) {
+        self.acc.raw = Some(payload.clone());
+    }
+
+    /// Fold one SSE event in, returning the event to emit (if any).
+    fn apply(
+        &mut self,
+        event_type: &str,
+        payload: &serde_json::Value,
+    ) -> Option<crate::types::StreamEvent> {
+        match event_type {
+            "message_start" => self.message_start(payload),
+            "content_block_start" => self.content_block_start(payload),
+            "content_block_delta" => self.content_block_delta(payload),
+            "message_delta" => self.message_delta(payload),
+            _ => None,
+        }
+    }
+
+    fn message_start(&mut self, payload: &serde_json::Value) -> Option<crate::types::StreamEvent> {
+        let message = payload.get("message")?;
+        if let Some(model) = message.get("model").and_then(|v| v.as_str()) {
+            self.acc.model = Some(model.to_owned());
+        }
+        let usage = message.get("usage")?;
+        self.input_tokens = u32_field(usage, "input_tokens");
+        self.output_tokens = u32_field(usage, "output_tokens");
+        Some(crate::types::StreamEvent::Metadata {
+            value: usage.clone(),
+        })
+    }
+
+    fn content_block_start(
+        &mut self,
+        payload: &serde_json::Value,
+    ) -> Option<crate::types::StreamEvent> {
+        let block = payload.get("content_block")?;
+        match block.get("type").and_then(|v| v.as_str()) {
+            Some("tool_use") => {
+                let index = block_index(payload);
+                let id = string_field(block, "id");
+                let name = string_field(block, "name");
+                self.acc.push_tool_call(index, Some(&id), Some(&name), "");
+                Some(crate::types::StreamEvent::ToolCallDelta {
+                    index,
+                    id: Some(id),
+                    name: Some(name),
+                    arguments_delta: String::new(),
+                })
+            }
+            Some("thinking") => {
+                let thinking = string_field(block, "thinking");
+                if !thinking.is_empty() {
+                    self.acc.push_reasoning(&thinking);
+                }
+                self.thinking_blocks.push(crate::types::ThinkingBlock {
+                    text: thinking,
+                    signature: block
+                        .get("signature")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                });
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn content_block_delta(
+        &mut self,
+        payload: &serde_json::Value,
+    ) -> Option<crate::types::StreamEvent> {
+        let delta = payload.get("delta")?;
+        match delta.get("type").and_then(|v| v.as_str()) {
+            Some("text_delta") => {
+                let text = string_field(delta, "text");
+                if text.is_empty() {
+                    return None;
+                }
+                self.acc.push_text(&text);
+                Some(crate::types::StreamEvent::TextDelta { delta: text })
+            }
+            Some("thinking_delta") => {
+                let text = string_field(delta, "thinking");
+                if text.is_empty() {
+                    return None;
+                }
+                self.acc.push_reasoning(&text);
+                if let Some(block) = self.thinking_blocks.last_mut() {
+                    block.text.push_str(&text);
+                }
+                Some(crate::types::StreamEvent::ReasoningDelta { delta: text })
+            }
+            Some("signature_delta") => {
+                self.append_signature(delta);
+                None
+            }
+            Some("input_json_delta") => {
+                let partial = string_field(delta, "partial_json");
+                if partial.is_empty() {
+                    return None;
+                }
+                let index = block_index(payload);
+                self.acc.push_tool_call(index, None, None, &partial);
+                Some(crate::types::StreamEvent::ToolCallDelta {
+                    index,
+                    id: None,
+                    name: None,
+                    arguments_delta: partial,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// A signature arrives in pieces and belongs to the block just opened.
+    fn append_signature(&mut self, delta: &serde_json::Value) {
+        let signature = string_field(delta, "signature");
+        if signature.is_empty() {
+            return;
+        }
+        if let Some(block) = self.thinking_blocks.last_mut() {
+            match &mut block.signature {
+                Some(existing) => existing.push_str(&signature),
+                None => block.signature = Some(signature),
+            }
+        }
+    }
+
+    fn message_delta(&mut self, payload: &serde_json::Value) -> Option<crate::types::StreamEvent> {
+        if let Some(delta) = payload.get("delta")
+            && let Some(reason) = delta.get("stop_reason").and_then(|v| v.as_str())
+        {
+            self.acc.finish_reason = Some(finish_reason_for_stop(reason));
+        }
+        let usage = payload.get("usage")?;
+        if let Some(tokens) = u32_field(usage, "output_tokens") {
+            self.output_tokens = Some(tokens);
+        }
+        Some(crate::types::StreamEvent::Metadata {
+            value: usage.clone(),
+        })
+    }
+
+    /// Close the stream into the response the caller receives.
+    fn into_response(self, warnings: Vec<String>) -> ChatResponse {
+        let usage = Usage {
+            prompt_tokens: self.input_tokens,
+            completion_tokens: self.output_tokens,
+            total_tokens: match (self.input_tokens, self.output_tokens) {
+                (Some(input), Some(output)) => Some(input + output),
+                _ => None,
+            },
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+        };
+        let mut response = self.acc.finish("anthropic", usage);
+        if !self.thinking_blocks.is_empty() {
+            response.message.reasoning = crate::types::join_thinking_text(&self.thinking_blocks);
+            response.message.thinking_blocks = self.thinking_blocks;
+        }
+        response.with_warnings(warnings)
     }
 }
 
@@ -1426,12 +1526,7 @@ fn parse_anthropic_response(raw: serde_json::Value) -> Result<ChatResponse> {
     let finish_reason = raw
         .get("stop_reason")
         .and_then(|v| v.as_str())
-        .map(|s| match s {
-            "end_turn" | "stop_sequence" => FinishReason::Stop,
-            "max_tokens" => FinishReason::Length,
-            "tool_use" => FinishReason::ToolCalls,
-            _ => FinishReason::Unknown,
-        });
+        .map(finish_reason_for_stop);
     let usage = raw
         .get("usage")
         .map(|u| Usage {
@@ -1490,6 +1585,140 @@ mod tests {
         provider()
             .build_chat_body_with_warnings(request)
             .map(|(body, _)| body)
+    }
+
+    #[cfg(feature = "streaming")]
+    fn stream_state() -> AnthropicStreamState {
+        AnthropicStreamState::new("claude-sonnet-4-5".to_owned())
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn text_deltas_accumulate_into_one_answer() {
+        let mut state = stream_state();
+        let first = state.apply(
+            "content_block_delta",
+            &json!({"delta": {"type": "text_delta", "text": "hel"}}),
+        );
+        assert!(
+            matches!(first, Some(crate::types::StreamEvent::TextDelta { delta }) if delta == "hel")
+        );
+        state.apply(
+            "content_block_delta",
+            &json!({"delta": {"type": "text_delta", "text": "lo"}}),
+        );
+        assert_eq!(state.into_response(vec![]).message.content.text(), "hello");
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn an_empty_text_delta_emits_nothing() {
+        let mut state = stream_state();
+        let event = state.apply(
+            "content_block_delta",
+            &json!({"delta": {"type": "text_delta", "text": ""}}),
+        );
+        assert!(event.is_none());
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn thinking_text_and_signature_land_on_the_same_block() {
+        let mut state = stream_state();
+        let opened = state.apply(
+            "content_block_start",
+            &json!({"index": 0, "content_block": {"type": "thinking", "thinking": "u"}}),
+        );
+        assert!(opened.is_none(), "opening a block emits no event");
+        state.apply(
+            "content_block_delta",
+            &json!({"delta": {"type": "thinking_delta", "thinking": "mbrella"}}),
+        );
+        state.apply(
+            "content_block_delta",
+            &json!({"delta": {"type": "signature_delta", "signature": "sig"}}),
+        );
+        let response = state.into_response(vec![]);
+        assert_eq!(response.message.reasoning.as_deref(), Some("umbrella"));
+        let blocks = &response.message.thinking_blocks;
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].text, "umbrella");
+        assert_eq!(blocks[0].signature.as_deref(), Some("sig"));
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn tool_arguments_arrive_in_fragments_under_one_index() {
+        let mut state = stream_state();
+        state.apply(
+            "content_block_start",
+            &json!({
+                "index": 1,
+                "content_block": {"type": "tool_use", "id": "tu_1", "name": "get_weather"}
+            }),
+        );
+        state.apply(
+            "content_block_delta",
+            &json!({"index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"city\":"}}),
+        );
+        state.apply(
+            "content_block_delta",
+            &json!({"index": 1, "delta": {"type": "input_json_delta", "partial_json": "\"Rome\"}"}}),
+        );
+        let response = state.into_response(vec![]);
+        assert_eq!(response.message.tool_calls.len(), 1);
+        let call = &response.message.tool_calls[0];
+        assert_eq!(call.id, "tu_1");
+        assert_eq!(call.name, "get_weather");
+        assert_eq!(call.arguments, "{\"city\":\"Rome\"}");
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn usage_from_both_events_becomes_one_total() {
+        let mut state = stream_state();
+        state.apply(
+            "message_start",
+            &json!({"message": {"model": "claude-sonnet-4-5", "usage": {"input_tokens": 12, "output_tokens": 1}}}),
+        );
+        state.apply(
+            "message_delta",
+            &json!({"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 40}}),
+        );
+        let response = state.into_response(vec![]);
+        assert_eq!(response.usage.prompt_tokens, Some(12));
+        assert_eq!(response.usage.completion_tokens, Some(40));
+        assert_eq!(response.usage.total_tokens, Some(52));
+        assert_eq!(response.finish_reason, Some(FinishReason::Stop));
+        assert_eq!(response.model, "claude-sonnet-4-5");
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn an_unseen_model_falls_back_to_the_configured_default() {
+        let state = stream_state();
+        assert_eq!(state.into_response(vec![]).model, "claude-sonnet-4-5");
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn an_error_event_reports_its_message_or_a_fallback() {
+        let described = json!({"type": "error", "error": {"message": "overloaded"}});
+        assert_eq!(
+            stream_error_message("error", &described).as_deref(),
+            Some("overloaded")
+        );
+
+        // An error object without a message still ends the stream, just
+        // without a diagnosis to offer.
+        let bare = json!({"type": "error", "error": {"type": "overloaded_error"}});
+        assert_eq!(
+            stream_error_message("error", &bare).as_deref(),
+            Some("unknown Anthropic stream error")
+        );
+
+        // A normal event carrying no `error` is not an error at all.
+        assert!(stream_error_message("message_start", &json!({})).is_none());
     }
 
     /// The wire vocabulary is Anthropic's own — `any` where OpenAI says
