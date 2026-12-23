@@ -1,6 +1,6 @@
 [package]
 name = "scoville"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 edition = "2024"
 description = "Scoville: one spicy common API for AI inference providers (Anthropic, OpenRouter, Copilot, llama.cpp, Strata, and OpenAI-compatible local servers)."
 license = "MIT"
