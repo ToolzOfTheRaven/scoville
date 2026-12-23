@@ -498,6 +498,50 @@ buckets never double-count). Models no catalog covers, and tokenless responses,
 yield `None`, never a guessed number. For offline math,
 `scoville::calculate_cost` works on any `ModelPricing` + `Usage` pair.
 
+Streaming requests ask for the final `usage` chunk (`stream_options.include_usage`),
+so a streamed call carries tokens and prices like any other. A server that
+rejects the field can opt out with `OpenAiCompatibleConfig::without_stream_usage`;
+streamed calls then report no tokens and cost `None`.
+
+### When there is no number
+
+`None` covers two different situations, and `Client::cost_gap` tells them apart —
+one is a catalog gap worth filing, the other is a provider staying quiet:
+
+```rust,no_run
+# fn report(client: &scoville::Client, resp: &scoville::ChatResponse) {
+use scoville::CostGap;
+
+match client.estimate_cost(resp) {
+    Some(cost) => println!("{cost}"),
+    None => match client.cost_gap(resp) {
+        Some(CostGap::UnpricedModel { provider, model }) =>
+            println!("no price for {provider}/{model}"),
+        Some(CostGap::NoTokensReported) => println!("provider reported no tokens"),
+        None => {}
+    },
+}
+# }
+```
+
+### Running total
+
+`UsageCost` adds bucket by bucket, and `CostLedger` keeps a session sum beside
+the count of calls it could *not* price — a total that quietly skips half a
+session is worse than no total:
+
+```rust,no_run
+# fn session(client: &scoville::Client, responses: &[scoville::ChatResponse]) -> String {
+use scoville::CostLedger;
+
+let mut ledger = CostLedger::default();
+for resp in responses {
+    ledger.record(client.estimate_cost(resp));
+}
+format!("${:.4} over {} calls ({} unpriced)", ledger.total(), ledger.priced_calls(), ledger.unpriced_calls())
+# }
+```
+
 ### Where the prices come from
 
 The rates in `src/prices.json` are derived from the pi-ai provider catalog, not

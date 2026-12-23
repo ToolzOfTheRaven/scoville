@@ -616,3 +616,114 @@ async fn anthropic_streams_signature_delta_and_replays_it() {
         json!({"type": "thinking", "thinking": "hm", "signature": "sig-s"})
     );
 }
+
+/// A streamed call must ask for the usage chunk, and the tokens that come back
+/// must price. Without the opt-in the server sends no usage at all, so every
+/// streamed call silently cost `None` — a failure invisible from the stream.
+#[tokio::test]
+async fn openai_compatible_stream_opts_into_usage_and_prices() {
+    let sse_body = [
+        sse(
+            "message",
+            &json!({
+                "model": "stream-model",
+                "choices": [{"index": 0, "delta": {"content": "hi"}}]
+            })
+            .to_string(),
+        ),
+        sse(
+            "message",
+            &json!({
+                "model": "stream-model",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1_000_000, "completion_tokens": 0, "total_tokens": 1_000_000}
+            })
+            .to_string(),
+        ),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+
+    let (base_url, handle) = spawn_raw_server(200, "text/event-stream", sse_body).await;
+
+    let provider = OpenAiCompatibleProvider::new(
+        OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
+            .with_default_model("stream-model"),
+    )
+    .expect("provider");
+
+    let mut stream = provider
+        .chat_stream(ChatRequest::new(vec![Message::user("hi")]))
+        .await
+        .expect("stream");
+    let mut response = None;
+    while let Some(event) = stream.next().await {
+        if let StreamEvent::Done { response: done } = event.expect("event") {
+            response = Some(done);
+        }
+    }
+    let response = response.expect("a completed stream");
+
+    // The wire contract: the request asked for usage, so the server owed tokens.
+    let captured = handle.await.expect("captured request");
+    let body = captured.body_json();
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["stream_options"], json!({"include_usage": true}));
+
+    // The tokens arrived, and they price at the registered rate.
+    assert_eq!(response.usage.prompt_tokens, Some(1_000_000));
+    let mut client = Client::new();
+    client.register_pricing(
+        "local",
+        "stream-model",
+        scoville::ModelPricing::new(3.0, 15.0),
+    );
+    let cost = client
+        .estimate_cost(&response)
+        .expect("a streamed call prices");
+    assert!((cost.total - 3.0).abs() < 1e-12, "got {}", cost.total);
+    assert_eq!(client.cost_gap(&response), None);
+}
+
+/// A server that rejects `stream_options` can opt out, and then the field is
+/// absent from the wire entirely rather than sent and ignored.
+#[tokio::test]
+async fn disabling_stream_usage_leaves_the_field_off_the_wire() {
+    let sse_body = [
+        sse(
+            "message",
+            &json!({
+                "model": "stream-model",
+                "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}]
+            })
+            .to_string(),
+        ),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+
+    let (base_url, handle) = spawn_raw_server(200, "text/event-stream", sse_body).await;
+
+    let provider = OpenAiCompatibleProvider::new(
+        OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
+            .with_default_model("stream-model")
+            .without_stream_usage(),
+    )
+    .expect("provider");
+
+    let mut stream = provider
+        .chat_stream(ChatRequest::new(vec![Message::user("hi")]))
+        .await
+        .expect("stream");
+    while let Some(event) = stream.next().await {
+        let _ = event.expect("event");
+    }
+
+    let captured = handle.await.expect("captured request");
+    let body = captured.body_json();
+    assert_eq!(body["stream"], true);
+    assert!(
+        body.get("stream_options").is_none(),
+        "an opted-out server must not receive the field"
+    );
+}

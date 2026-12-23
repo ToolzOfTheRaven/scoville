@@ -50,6 +50,19 @@ pub struct OpenAiCompatibleConfig {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_redirects: Option<usize>,
+    /// Ask streamed responses for token usage via `stream_options`.
+    ///
+    /// On by default. OpenAI-compatible servers send a `usage` chunk on a stream
+    /// only when the request opts in, and without it a streamed call reports no
+    /// tokens at all — so [`Client::estimate_cost`](crate::Client::estimate_cost)
+    /// has nothing to price and every streamed call costs `None`. Turn it off for
+    /// a server that rejects the field rather than ignoring it.
+    #[serde(default = "default_true")]
+    pub stream_usage: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 redacted_debug!(OpenAiCompatibleConfig {
@@ -62,6 +75,7 @@ redacted_debug!(OpenAiCompatibleConfig {
     auth_hint,
     skip_model_listing,
     max_redirects,
+    stream_usage,
 });
 
 impl OpenAiCompatibleConfig {
@@ -80,6 +94,7 @@ impl OpenAiCompatibleConfig {
             auth_hint: None,
             skip_model_listing: false,
             max_redirects: None,
+            stream_usage: true,
         }
     }
 
@@ -107,6 +122,16 @@ impl OpenAiCompatibleConfig {
     /// transports cannot reach it — setting it makes the budget the caller's.
     pub fn with_max_redirects(mut self, max: usize) -> Self {
         self.max_redirects = Some(max);
+        self
+    }
+
+    /// Stop asking streams for token usage.
+    ///
+    /// For a server that errors on the unknown `stream_options` field. Cost
+    /// estimation goes blind on streamed calls as a result — the response simply
+    /// carries no tokens to price.
+    pub fn without_stream_usage(mut self) -> Self {
+        self.stream_usage = false;
         self
     }
 
@@ -463,7 +488,29 @@ impl InferenceProvider for OpenAiCompatibleProvider {
     async fn chat_stream(&self, request: ChatRequest) -> Result<crate::streaming::EventStream> {
         let mut body = self.build_chat_body(&request)?;
         body["stream"] = serde_json::json!(true);
+        if self.config.stream_usage {
+            request_stream_usage(&mut body);
+        }
         self.stream_response(body).await
+    }
+}
+
+/// Opt a streaming request into the server's final `usage` chunk.
+///
+/// An `extra`-supplied `stream_options` wins on its own keys: a caller already
+/// steering that object keeps control, and `include_usage` is only filled in
+/// where it is absent rather than replacing what they asked for.
+#[cfg(feature = "streaming")]
+fn request_stream_usage(body: &mut serde_json::Value) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    let options = obj
+        .entry("stream_options")
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(opts) = options.as_object_mut() {
+        opts.entry("include_usage")
+            .or_insert_with(|| serde_json::json!(true));
     }
 }
 
@@ -870,5 +917,57 @@ mod tests {
             .expect("body");
         assert_eq!(body["reasoning_effort"], json!("medium"));
         assert_eq!(body["reasoning"], json!({"max_tokens": 2048}));
+    }
+
+    /// Streaming must opt into the usage chunk, or a streamed call reports no
+    /// tokens and cost estimation is blind on the path agents actually use.
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn streaming_requests_the_usage_chunk() {
+        let mut body = provider()
+            .build_chat_body(&ChatRequest::new(vec![Message::user("hi")]))
+            .expect("body");
+        body["stream"] = json!(true);
+        request_stream_usage(&mut body);
+
+        assert_eq!(body["stream_options"], json!({"include_usage": true}));
+    }
+
+    /// The default is on: a harness that never heard of `stream_usage` still gets
+    /// priced streams instead of silent `None` costs.
+    #[test]
+    fn stream_usage_is_opted_in_by_default() {
+        assert!(provider().config().stream_usage);
+        assert!(OpenAiCompatibleConfig::llamacpp("http://127.0.0.1:1/v1").stream_usage);
+    }
+
+    /// A server that rejects unknown parameters can turn the opt-out on, and then
+    /// the field must be absent entirely.
+    #[test]
+    fn disabling_stream_usage_sends_no_stream_options() {
+        let config = OpenAiCompatibleConfig::new("local", "Local", "http://127.0.0.1:1/v1")
+            .with_default_model("test-model")
+            .without_stream_usage();
+        let provider = OpenAiCompatibleProvider::new(config).expect("provider");
+        assert!(!provider.config().stream_usage);
+    }
+
+    /// A caller steering `stream_options` through `extra` keeps their keys; the
+    /// opt-in fills the gap rather than overwriting the object.
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn an_explicit_stream_options_keeps_its_own_keys() {
+        let mut body = provider()
+            .build_chat_body(
+                &ChatRequest::new(vec![Message::user("hi")])
+                    .extra("stream_options", json!({"include_usage": false, "x": 1})),
+            )
+            .expect("body");
+        request_stream_usage(&mut body);
+
+        assert_eq!(
+            body["stream_options"],
+            json!({"include_usage": false, "x": 1})
+        );
     }
 }
