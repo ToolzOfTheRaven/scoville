@@ -32,13 +32,15 @@ Scoville provides a stable, harness-friendly abstraction:
 ## Features
 
 - **Unified chat API** — send the same `ChatRequest` to different providers
-- **Reasoning / chain-of-thought** — ask for a model's thinking with one `Reasoning` knob and stream it separately via `StreamEvent::ReasoningDelta` (Anthropic extended thinking + OpenAI-compatible `reasoning_content`/`reasoning_effort`)
+- **Reasoning / chain-of-thought** — ask for a model's thinking with one `Reasoning` knob and stream it separately via `StreamEvent::ReasoningDelta` (Anthropic extended thinking + OpenAI-compatible `reasoning_content`/`reasoning_effort`); signed `ThinkingBlock`s can be captured and replayed across turns via `Message::with_thinking_blocks`
 - **Built-in providers**
   - **OpenAI-compatible** (llama.cpp, Strata, Ollama, LM Studio, vLLM, proxies)
   - **Anthropic** (Messages API — API key or Claude Code CLI OAuth)
   - **OpenRouter** (chat + model listing + attribution headers)
   - **GitHub Copilot** (CLI login with token exchange, OpenAI-compatible proxy mode, plus an adapter hook for native SDK integration)
 - **CLI-driven login** — import credentials from `claude auth login` / `copilot login` instead of pasting tokens by hand
+- **Browser OAuth (PKCE)** — sign in to Anthropic without the `claude` CLI, or use Copilot's GitHub device flow: Scoville hands you the verification URL to display and completes the token exchange in the background
+- **Honest degradation** — when a provider has to adapt a request (drop `temperature` under extended thinking, clamp a thinking budget, truncate stop sequences), it says so through `ChatResponse::warnings()` instead of quietly doing something different from what was asked
 - **Harness snapshot** — one serializable snapshot containing providers, models, and auth states
 - **Auth primitives** — `auth_status`, `login`, `logout` where supported
 - **Provider metadata** — capabilities, auth hints, base URL, display name
@@ -50,7 +52,7 @@ Scoville provides a stable, harness-friendly abstraction:
 | Provider | Built-in | Auth | Notes |
 |---|---:|---:|---|
 | OpenAI-compatible | ✅ | Optional | Works with local/remote servers exposing `/v1/chat/completions` (e.g. llama.cpp, Strata, Ollama, LM Studio, vLLM). |
-| Anthropic | ✅ | API key or CLI | `ANTHROPIC_API_KEY`, or OAuth credentials imported from the Claude Code CLI (`claude auth login`). |
+| Anthropic | ✅ | API key, CLI, or browser | `ANTHROPIC_API_KEY`, OAuth credentials imported from the Claude Code CLI (`claude auth login`), or a PKCE browser login when no CLI is installed. |
 | OpenRouter | ✅ | API key | Uses `OPENROUTER_API_KEY`; supports optional attribution headers (`HTTP-Referer`, `X-Title`). |
 | GitHub Copilot | ✅ (CLI/proxy/hook) | CLI or proxy | Imports GitHub credentials from the Copilot CLI and exchanges them for Copilot session tokens. Proxy mode via an OpenAI-compatible endpoint; native JSON-RPC runtimes can be integrated by implementing `InferenceProvider`. |
 
@@ -403,6 +405,25 @@ Expiry is handled for you: expired Claude OAuth tokens are refreshed automatical
 
 `logout` clears the cached credential and signs the CLI out where a CLI is installed.
 
+### Browser login (no CLI required)
+
+Neither subscription provider needs its CLI installed. If `claude` is missing and the login is `interactive`, Anthropic's `login` runs a PKCE browser flow on its own: it returns a `LoginAction::DeviceCode` as soon as the verification URL is known — display that URL to the user — and the code is traded for tokens in a background task. The credential then appears in `auth_status`; a failed background login surfaces there as `login_error` instead of vanishing.
+
+```rust,no_run
+use scoville::{Client, LoginOptions};
+
+# async fn example(client: Client) -> scoville::Result<()> {
+let mut options = LoginOptions::default();
+options.interactive = true; // required for the browser fallback
+let action = client.login("anthropic", options).await?;
+// Display the verification URL from `action`, then poll
+// client.auth_status("anthropic") until the credential appears.
+println!("{action:?}");
+# Ok(()) }
+```
+
+Copilot's CLI login supports the GitHub device flow the same way — pass `web_flow: true` in `LoginOptions::extra` (the equivalent of `copilot login --web-flow`).
+
 ## Harness Snapshot
 
 For settings screens or diagnostics, Scoville can produce a single serializable snapshot.
@@ -487,9 +508,11 @@ Scoville is intentionally small and modular:
 
 - `types` — unified request/response/model/auth/stream-event data structures
 - `provider` — core traits (`InferenceProvider`, `AuthProvider`)
-- `providers::*` — built-in provider adapters, local profiles, and native Copilot adapter wiring
+- `providers::*` — built-in provider adapters, shared HTTP plumbing, local profiles, and native Copilot adapter wiring
 - `streaming` — SSE decoder and shared streaming primitives (`streaming` feature)
 - `client` — provider registry, routing, streaming, and harness snapshot helpers
+- `cli_auth` — shared CLI/credential helpers: exec discovery, login polling, secret probing
+- `oauth` — browser OAuth (PKCE) for subscription providers (`native-providers` feature)
 - `error` — typed error surface
 
 This keeps the core API stable while allowing provider-specific implementations (including SDK-based adapters) to evolve independently.

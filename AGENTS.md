@@ -15,7 +15,7 @@ endpoint such as llama.cpp / Ollama / LM Studio / vLLM / Strata).
 It is a **library, not a binary**. There is no `main.rs`. The consumer is an
 existing "harness" that registers providers and sends a `ChatRequest`.
 
-- Edition **2024** (let-chains in `if` are valid here — see `tests/integration_http.rs`)
+- Edition **2024** (modern Rust — the toolchain must support edition 2024)
 - Async runtime: **tokio**, but the crate never spawns a runtime itself. Only
   `#[cfg(test)]` / examples / integration tests do.
 - TLS: **rustls**, never native-openssl. Do not change this.
@@ -27,29 +27,35 @@ existing "harness" that registers providers and sends a `ChatRequest`.
 ```
 Cargo.toml            feature flags + [[example]]/[[test]] wiring  <-- read first
 README.md             user-facing docs; keep in sync when API changes
+CHANGELOG.md          local-only session artifact (gitignored); release notes carry history
 examples/basic.rs     required-features = ["native-providers"]
 examples/features.rs  required-features = ["full"]
 src/
   lib.rs              crate docs + re-exports (the public surface)
-  types.rs            unified ChatRequest/ChatResponse/Message/StreamEvent/ModelInfo
-  provider.rs         traits: InferenceProvider, AuthProvider + ProviderInfo/LoginAction
+  types.rs            unified ChatRequest/ChatResponse/Message/StreamEvent/ModelInfo/ThinkingBlock
+  provider.rs         traits: InferenceProvider, AuthProvider + ProviderInfo/LoginAction/AuthStatus
   client.rs           Client registry, routing, harness_snapshot
-  error.rs            Error enum (thiserror) + Result alias
+  error.rs            Error enum (thiserror) + Result alias + error_from_response/json_message
   streaming.rs        SSE decoder (feature = streaming)
-  cli_auth.rs         shared CLI/credential helpers: exec discovery, JSON probing, polling
+  cli_auth.rs         shared CLI/credential spine: exec discovery, run_cli_login, probe_secret/keychain_secret
+  oauth.rs            browser OAuth (PKCE): authorize URLs, loopback callback server, token exchange
+  redact.rs           redacted_debug! macro for credential-bearing types (private)
   providers/
     mod.rs            re-exports, cfg gates
+    http.rs           shared HTTP plumbing: client builder, URL joining (/v1 dedup), headers, SSE preamble
     openai_compatible.rs  the workhorse — most local backends are this
-    anthropic.rs      Messages API + OAuth/CLI credential lifecycle (largest file)
+    anthropic.rs      Messages API + CLI/browser OAuth credential lifecycle (largest file)
     openrouter.rs     OpenAI-compatible + attribution headers
-    copilot.rs        proxy mode + CLI token import
+    copilot.rs        proxy mode + CLI token import + GitHub device flow
     copilot_native.rs feature = copilot; CopilotSessionAdapter bridge
     local.rs          feature = local; profiles, health checks, discovery
  tests/
-  integration_http.rs      always compiled; hand-rolled TCP servers
+  common/mod.rs            shared hand-rolled TCP servers (spawn_json_server/spawn_raw_server/spawn_sequence_server, sse)
+  integration_http.rs      required-features = ["native-providers"]
   integration_streaming.rs required-features = ["streaming"]
   integration_local.rs     required-features = ["local"]
-  integration_copilot.rs   required-features = ["copilot"]
+  integration_copilot.rs   required-features = ["copilot", "native-providers"]
+  integration_copilot_auth.rs required-features = ["copilot", "native-providers"]
 ```
 
 ---
@@ -85,7 +91,7 @@ catch that. Always check `--no-default-features` combinations.
 
 | Flag | Implies | Gates |
 |---|---|---|
-| `native-providers` | — (default) | `reqwest`-based providers, `src/providers/*` |
+| `native-providers` | — (default) | `reqwest`-based providers, `src/providers/*`, `src/oauth.rs`; also pulls the PKCE deps (`sha2`, `base64`, `getrandom`) for browser OAuth |
 | `streaming` | `native-providers` | SSE, `Client::chat_stream`, `InferenceProvider::chat_stream` |
 | `local` | `native-providers` | `LocalProfile`, health checks, discovery |
 | `copilot` | — | `copilot_native.rs`, `CopilotSessionAdapter` |
@@ -165,9 +171,17 @@ overrides it and errors with `ProviderNotFound` on an unknown id.
 - Map HTTP failures into the typed enum: `Error::Provider{id, status, message}`
   via the `Error::provider(...)` helper, `Error::Auth`, `Error::Config`,
   `Error::Unsupported`, `Error::Timeout`.
-- Provider-specific error JSON should be parsed into a readable message
-  (see `error_message` / `anthropic_error` in `anthropic.rs`) — do not surface a
+- Provider-specific error JSON should be parsed into a readable message via
+  the shared `error::error_from_response` (checks the status *first*, reads the
+  body under `MAX_ERROR_BODY_BYTES`) plus a per-provider extractor
+  (`anthropic_error_message`, `openai_error_message`, …) — do not surface a
   raw status code to the harness.
+- New wire providers build on `providers::http` (client builder, URL joining
+  with `/v1` dedup, validated headers, SSE post-and-stream preamble) instead of
+  growing per-provider copies.
+- Credential-bearing types redact through the `redacted_debug!` macro
+  (`src/redact.rs`) — the secret/non-secret split is an explicit per-field
+  marker, not a hand-maintained `Debug` impl.
 
 **Async**
 - `#[async_trait]` on trait impls; keep providers `Send + Sync`.
@@ -194,14 +208,18 @@ overrides it and errors with `ProviderNotFound` on an unknown id.
 5. Separate the wire format from the unified types: a `build_*_body()` that goes
    `ChatRequest -> serde_json::Value`, and a `parse_*_response()` that goes back.
    Keep them as free functions where possible so they are unit-testable.
-6. Handle `Content::Text` **and** `Content::Parts` on the way in, and system
+6. Build on the shared `providers::http` plumbing (client builder, URL joining,
+   validated headers, `error_from_response`) instead of per-provider copies, and
+   redact any credential field with `redacted_debug!`.
+7. Handle `Content::Text` **and** `Content::Parts` on the way in, and system
    messages separately if the API demands it (see `split_system_messages`).
-7. Unknown/provider-specific request fields go through `ChatRequest.extra`, not a
+8. Unknown/provider-specific request fields go through `ChatRequest.extra`, not a
    new field on `ChatRequest`.
-8. Implement `chat_stream` only if the API streams; otherwise leave the default.
-9. Gate the module in `src/providers/mod.rs` + re-export; gate in `src/lib.rs` if
+9. Implement `chat_stream` only if the API streams; otherwise leave the default.
+10. Gate the module in `src/providers/mod.rs` + re-export; gate in `src/lib.rs` if
    it needs a new feature flag.
-10. Add integration tests in `tests/` and a row to the README provider table.
+11. Add integration tests in `tests/` (reuse the shared servers in
+   `tests/common/mod.rs`) and a row to the README provider table.
 
 ---
 
@@ -211,9 +229,9 @@ overrides it and errors with `ProviderNotFound` on an unknown id.
   test pure logic: credential parsing, expiry skew, header construction, SSE
   decoding, JSON mapping.
 - **Integration tests** in `tests/` spin up a **hand-rolled TCP server** on
-  `127.0.0.1:0` (`spawn_json_server` / `spawn_raw_server` in
-  `tests/integration_http.rs`) that captures the request and returns a canned
-  response. This is deliberate: **no `wiremock`, no `mockall`, no mock crates.**
+  `127.0.0.1:0` (the shared `spawn_json_server` / `spawn_raw_server` /
+  `spawn_sequence_server` / `sse` helpers in `tests/common/mod.rs`) that
+  captures the request and returns a canned response. This is deliberate: **no `wiremock`, no `mockall`, no mock crates.**
   Keep it that way — it keeps the dependency tree small and lets tests assert on
   the exact bytes/headers sent.
 - Prefer asserting on the **captured request** (headers, path, body) — that is
@@ -262,6 +280,30 @@ it does not build examples or tests.
   lives behind `streaming`, so a green default run says nothing about it. Run
   `cargo test --all-features` before believing a streaming change is verified.
 
+### Resolved in 0.1.0-alpha.5/6 (do not reintroduce)
+
+- **`Error::Http` carries a stable `String`, not a `reqwest::Error`** — the
+  variant reads the same across every transport. `From<reqwest::Error>` is kept;
+  all non-success paths go through `error::error_from_response` with a
+  per-provider message extractor, so a 502 HTML page never becomes an opaque
+  parse error and the status is never thrown away.
+- **URL joining owns the `/v1` dedup.** Joining a base that already ends in
+  `/v1` used to produce `/v1/v1/messages`; `providers::http`'s joiner handles
+  it. Do not string-concatenate provider base URLs by hand.
+- **The SSE decoder accepts lone `\r` line endings**, not just `\n` or `\r\n`.
+- **No placeholder tool calls on index gaps.** OpenAI-compatible streams key
+  tool calls by index and skip holes; do not re-add gap-filling placeholders.
+- **Refreshed credentials persist atomically at 0600**, so a crash mid-write
+  cannot leave a half-written or world-readable credential file.
+- **Feature-gated helpers stay `cfg`-gated.** The consolidation helpers
+  (`rebrand_response`, `ModelInfo::from_list_entry`, the `providers::http`
+  imports, …) are only reachable from feature-gated callers; ungated, they warn
+  under `--no-default-features` combinations. The alpha.6 release exists solely
+  to close that gap — keep the matrix warning-free.
+- **`CHANGELOG.md` is local-only.** It left the repo tree in alpha.5 (now
+  gitignored); the GitHub release notes carry the history. Do not commit it
+  back, and do not assume it ships in the tarball (see §10).
+
 ---
 
 ## 8. Do not
@@ -279,6 +321,11 @@ it does not build examples or tests.
   breaking change.
 - Do not decode SSE per HTTP chunk. The decoder owns a byte buffer for a reason
   (§7, alpha.3); per-chunk `String::from_utf8_lossy` corrupts split characters.
+- Do not bypass `providers::http` with per-provider client builders, URL
+  joining, or header construction — the shared plumbing exists so wire-format
+  fixes land once.
+- Do not hand-write `Debug` for credential-bearing types; use `redacted_debug!`
+  so the secret/non-secret split stays an explicit per-field marker.
 - Do not leave the feature matrix red.
 
 ---
@@ -289,10 +336,10 @@ it does not build examples or tests.
 |---|---|
 | New provider | `src/providers/openai_compatible.rs` (simplest full example) |
 | Streaming behaviour | `src/streaming.rs`, then `anthropic.rs::stream_response` |
-| Auth / login flow | `src/provider.rs`, `src/cli_auth.rs`, `anthropic.rs::auth_status` |
+| Auth / login flow | `src/provider.rs`, `src/cli_auth.rs`, `src/oauth.rs`, `anthropic.rs::auth_status` |
 | Local server discovery | `src/providers/local.rs` |
 | Public API change | `src/lib.rs` re-exports + README + doctest |
-| Wire-format bug | the `build_*_body` / `parse_*_response` fns, then `tests/integration_http.rs` |
+| Wire-format bug | the `build_*_body` / `parse_*_response` fns + `providers/http.rs`, then `tests/common/mod.rs` |
 | Feature-flag breakage | `Cargo.toml` + the matrix in §3 |
 | Cutting a release | §10 below |
 
@@ -306,9 +353,11 @@ Run these in order. Skipping step 3 is how a release ships broken.
    suffix (`0.1.0-alpha.1`). Cargo never resolves pre-releases implicitly, so any
    README snippet must name the **exact** version — `scoville = "0.1"` will not
    match `0.1.0-alpha.1`.
-2. **Update `CHANGELOG.md`** — move entries out of `[Unreleased]` into a dated
-   section and refresh the compare links at the bottom. It ships in the tarball,
-   so it must be accurate before `cargo publish`, not after.
+2. **Write the release notes** — `CHANGELOG.md` is a local-only drafting
+   artifact (gitignored since alpha.5; untracked files never ship in the
+   tarball). Move entries out of `[Unreleased]` into a dated section, then
+   carry that section into the GitHub release notes — that is the history
+   users see.
 3. **Run the full gate set.** All four must be clean:
    ```bash
    cargo fmt --check
@@ -317,7 +366,8 @@ Run these in order. Skipping step 3 is how a release ships broken.
    # plus the §3 feature matrix
    ```
 4. **Inspect the tarball** — `cargo package --list --allow-dirty`. Confirm no
-   stray files, no fixtures with credentials, and that `CHANGELOG.md` is present.
+   stray files, no fixtures with credentials, and that the gitignored session
+   artifacts (`CHANGELOG.md`, `REVIEW.md`, `PLAN.md`) are absent.
 5. **Commit, tag, push:**
    ```bash
    git tag -a vX.Y.Z -m "Scoville X.Y.Z"
