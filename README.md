@@ -597,13 +597,13 @@ not always share their base model's rate, and not always its window either.
 
 ## Custom Provider / SDK Adapter
 
-Implement `InferenceProvider` (and optionally `AuthProvider`) to integrate any backend or official SDK.
+Implement `InferenceProvider` (and optionally `AuthProvider`) to integrate any backend or official SDK, then register it like any built-in provider.
 
 ```rust
 use async_trait::async_trait;
 use scoville::{
     types::{ChatRequest, ChatResponse, FinishReason, Message, ModelInfo, Usage},
-    InferenceProvider, Result,
+    Client, InferenceProvider, Result,
 };
 
 struct MyProvider;
@@ -647,12 +647,9 @@ impl InferenceProvider for MyProvider {
         })
     }
 }
-```
 
-Register it like any built-in provider:
-
-```rust,ignore
-let mut client = scoville::Client::new();
+// Register it like any built-in provider:
+let mut client = Client::new();
 client.register_provider(MyProvider);
 ```
 
