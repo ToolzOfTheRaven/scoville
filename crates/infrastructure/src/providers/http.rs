@@ -8,11 +8,9 @@
 //! wherever someone remembered to copy it.
 
 #[cfg(feature = "streaming")]
-use crate::error::error_from_response;
-use crate::error::{Error, Result};
-#[cfg(feature = "streaming")]
 use reqwest::header::ACCEPT;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use scoville_domain::error::{Error, Result};
 use std::collections::BTreeMap;
 use std::time::Duration;
 use url::Url;
@@ -34,6 +32,16 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// `max_redirects` bounds the redirect policy when the caller's harness
 /// already spends a redirect budget of its own; `None` leaves reqwest's
 /// default in place.
+#[allow(dead_code)]
+pub(crate) fn map_reqwest(err: reqwest::Error) -> Error {
+    Error::Http(err.to_string())
+}
+
+fn map_url(err: url::ParseError) -> Error {
+    // Preserve a stable message without coupling the domain to the url crate type.
+    Error::Config(format!("url error: {err}"))
+}
+
 pub(crate) fn http_client(max_redirects: Option<usize>) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .user_agent(USER_AGENT)
@@ -41,7 +49,7 @@ pub(crate) fn http_client(max_redirects: Option<usize>) -> Result<reqwest::Clien
     if let Some(max) = max_redirects {
         builder = builder.redirect(reqwest::redirect::Policy::limited(max));
     }
-    Ok(builder.build()?)
+    builder.build().map_err(map_reqwest)
 }
 
 /// Join a configured base URL with an API path.
@@ -63,7 +71,7 @@ pub(crate) fn join_url(base: &str, path: &str) -> Result<Url> {
     } else {
         format!("{base}{path}")
     };
-    Ok(Url::parse(&full)?)
+    Url::parse(&full).map_err(map_url)
 }
 
 /// Start a header map carrying the JSON content type.
@@ -122,9 +130,15 @@ pub(crate) async fn post_sse(
     message: impl FnOnce(&serde_json::Value) -> Option<String>,
 ) -> Result<SseStream> {
     headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
-    let resp = http.post(url).headers(headers).json(body).send().await?;
+    let resp = http
+        .post(url)
+        .headers(headers)
+        .json(body)
+        .send()
+        .await
+        .map_err(map_reqwest)?;
     if !resp.status().is_success() {
-        return Err(error_from_response(provider, resp, message).await);
+        return Err(crate::error::error_from_response(provider, resp, message).await);
     }
     Ok(Box::pin(crate::streaming::sse_events(resp.bytes_stream())))
 }

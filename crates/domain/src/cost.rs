@@ -10,7 +10,7 @@
 //! yields `None`, never an invented number. [`CostGap`] says which of the two
 //! happened, so a caller can tell an unpriced model from a silent one.
 
-use crate::types::Usage;
+use crate::chat::Usage;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 

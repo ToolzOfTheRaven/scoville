@@ -1,0 +1,57 @@
+[package]
+name = "scoville"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Scoville: one spicy common API for local AI inference (llama.cpp, Strata, Ollama, LM Studio, vLLM, and any OpenAI-compatible server)."
+readme = "../../README.md"
+repository.workspace = true
+keywords = ["ai", "llm", "inference", "local", "openai"]
+categories = ["api-bindings", "asynchronous"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["native-providers"]
+native-providers = ["dep:scoville-infrastructure", "scoville-infrastructure/native-providers"]
+streaming = ["native-providers", "scoville-domain/streaming", "scoville-application/streaming", "scoville-infrastructure/streaming"]
+local = ["native-providers", "scoville-infrastructure/local", "dep:tokio"]
+full = ["native-providers", "streaming", "local"]
+
+[dependencies]
+scoville-domain.workspace = true
+scoville-application.workspace = true
+scoville-infrastructure = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt", "time"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util"] }
+futures-util = "0.3"
+serde_json = "1"
+async-trait = "0.1"
+
+[[example]]
+name = "basic"
+path = "../../examples/basic.rs"
+required-features = ["native-providers"]
+
+[[example]]
+name = "features"
+path = "../../examples/features.rs"
+required-features = ["full"]
+
+[[test]]
+name = "integration_http"
+path = "../../tests/integration_http.rs"
+required-features = ["native-providers"]
+
+[[test]]
+name = "integration_streaming"
+path = "../../tests/integration_streaming.rs"
+required-features = ["streaming"]
+
+[[test]]
+name = "integration_local"
+path = "../../tests/integration_local.rs"
+required-features = ["local"]

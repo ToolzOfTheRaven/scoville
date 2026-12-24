@@ -1,15 +1,9 @@
-//! The unified data model every provider speaks.
+//! Conversation and inference value objects. Pure data, no I/O.
 //!
 //! A harness builds a [`ChatRequest`] from these types and reads a
-//! [`ChatResponse`] back, whatever backend is behind it. The point of the
-//! model is the overlap between providers: roles, tool calls, reasoning and
-//! usage all have a shape here that any built-in or custom provider can map
-//! onto without losing meaning.
-//!
-//! Where providers genuinely differ, the difference is kept rather than
-//! flattened away — `Content` can stay structured instead of collapsing to a
-//! string, and `ChatResponse::raw` keeps the provider's own JSON so nothing is
-//! unrecoverable.
+//! [`ChatResponse`] back, whatever backend is behind it. Provider-specific
+//! differences are preserved (`Content` stays structured, `raw` keeps the
+//! original payload) rather than flattened away.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -838,8 +832,7 @@ impl ModelInfo {
     /// entry's own field and falls back to the id, matching what every list
     /// path shows; the original object is preserved in `raw` so
     /// provider-specific metadata is never silently dropped.
-    #[cfg(feature = "native-providers")]
-    pub(crate) fn from_list_entry(entry: serde_json::Value) -> Option<Self> {
+    pub fn from_list_entry(entry: serde_json::Value) -> Option<Self> {
         let id = entry.get("id").and_then(|v| v.as_str())?.to_owned();
         let display_name = entry
             .get("display_name")
@@ -864,8 +857,7 @@ impl ModelInfo {
     /// Listing for a configured default when no model list is available.
     /// `owned_by` names the provider when known; `display_name` mirrors the
     /// id, the convention every list path uses.
-    #[cfg(feature = "native-providers")]
-    pub(crate) fn fallback(id: &str, owned_by: Option<&str>) -> Self {
+    pub fn fallback(id: &str, owned_by: Option<&str>) -> Self {
         Self {
             id: id.to_owned(),
             display_name: Some(id.to_owned()),

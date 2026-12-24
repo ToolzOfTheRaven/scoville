@@ -6,20 +6,20 @@
 //! compatible server agrees on.
 
 use super::http;
+use super::http::map_reqwest;
+use crate::error::{error_from_response, json_message};
 use crate::redact::redacted_debug;
-use crate::{
-    error::{Error, Result},
-    provider::{
-        AuthProvider, AuthState, AuthStatus, InferenceProvider, LoginAction, LoginOptions,
-        ProviderInfo,
-    },
-    types::{
-        ChatRequest, ChatResponse, Content, ContentPart, FinishReason, Message, ModelInfo, Role,
-        Usage,
-    },
-};
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, HeaderMap};
+use scoville_domain::{
+    auth::{AuthState, AuthStatus, LoginAction, LoginOptions, ProviderInfo},
+    chat::{
+        ChatRequest, ChatResponse, Content, ContentPart, FinishReason, Message, ModelInfo, Role,
+        ToolCall, ToolChoice, Usage,
+    },
+    error::{Error, Result},
+    port::{AuthProvider, InferenceProvider},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use url::Url;
@@ -312,7 +312,7 @@ impl OpenAiCompatibleProvider {
                 let chunk: serde_json::Value = match serde_json::from_str(data) {
                     Ok(v) => v,
                     Err(e) => {
-                        yield crate::types::StreamEvent::Error {
+                        yield scoville_domain::chat::StreamEvent::Error {
                             message: format!("invalid SSE payload: {e}"),
                         };
                         return;
@@ -321,7 +321,7 @@ impl OpenAiCompatibleProvider {
                 if let Some(err) = chunk.get("error") {
                     let message = crate::error::json_message(&chunk, &["error"])
                         .unwrap_or_else(|| err.to_string());
-                    yield crate::types::StreamEvent::Error { message };
+                    yield scoville_domain::chat::StreamEvent::Error { message };
                     return;
                 }
                 acc.raw = Some(chunk.clone());
@@ -330,7 +330,7 @@ impl OpenAiCompatibleProvider {
                 }
                 if let Some(u) = chunk.get("usage") {
                     usage = parse_usage(Some(u));
-                    yield crate::types::StreamEvent::Metadata { value: u.clone() };
+                    yield scoville_domain::chat::StreamEvent::Metadata { value: u.clone() };
                 }
                 if let Some(choice) = chunk
                     .get("choices")
@@ -342,14 +342,14 @@ impl OpenAiCompatibleProvider {
                             && !reasoning.is_empty()
                         {
                             acc.push_reasoning(reasoning);
-                            yield crate::types::StreamEvent::ReasoningDelta {
+                            yield scoville_domain::chat::StreamEvent::ReasoningDelta {
                                 delta: reasoning.to_owned(),
                             };
                         }
                         if let Some(content) = delta.get("content").and_then(|v| v.as_str())
                             && !content.is_empty() {
                                 acc.push_text(content);
-                                yield crate::types::StreamEvent::TextDelta {
+                                yield scoville_domain::chat::StreamEvent::TextDelta {
                                     delta: content.to_owned(),
                                 };
                             }
@@ -370,7 +370,7 @@ impl OpenAiCompatibleProvider {
                                     .to_owned();
 
                                 acc.push_tool_call(index, id.as_deref(), name.as_deref(), &arguments_delta);
-                                yield crate::types::StreamEvent::ToolCallDelta {
+                                yield scoville_domain::chat::StreamEvent::ToolCallDelta {
                                     index,
                                     id,
                                     name,
@@ -385,7 +385,7 @@ impl OpenAiCompatibleProvider {
                 }
             }
 
-            yield crate::types::StreamEvent::Done {
+            yield scoville_domain::chat::StreamEvent::Done {
                 response: acc.finish(&provider, usage),
             };
         }))
@@ -465,11 +465,19 @@ impl InferenceProvider for OpenAiCompatibleProvider {
                 .unwrap_or_default());
         }
         let url = self.endpoint("/v1/models")?;
-        let resp = self.http.get(url).headers(self.headers()?).send().await?;
+        let resp = self
+            .http
+            .get(url)
+            .headers(self.headers()?)
+            .send()
+            .await
+            .map_err(map_reqwest)?;
         if !resp.status().is_success() {
-            return Err(error_from_response(&self.config.id, resp).await);
+            return Err(
+                error_from_response(self.config.id.as_str(), resp, openai_error_message).await,
+            );
         }
-        let body: serde_json::Value = resp.json().await?;
+        let body: serde_json::Value = resp.json().await.map_err(map_reqwest)?;
         let models = body
             .get("data")
             .and_then(|v| v.as_array())
@@ -491,11 +499,14 @@ impl InferenceProvider for OpenAiCompatibleProvider {
             .headers(self.headers()?)
             .json(&body)
             .send()
-            .await?;
+            .await
+            .map_err(map_reqwest)?;
         if !resp.status().is_success() {
-            return Err(error_from_response(&self.config.id, resp).await);
+            return Err(
+                error_from_response(self.config.id.as_str(), resp, openai_error_message).await,
+            );
         }
-        let raw: serde_json::Value = resp.json().await?;
+        let raw: serde_json::Value = resp.json().await.map_err(map_reqwest)?;
 
         parse_openai_chat_response(&self.config.id, raw)
     }
@@ -604,27 +615,21 @@ fn reasoning_field(value: &serde_json::Value) -> Option<&str> {
         .find_map(|v| v.as_str())
 }
 
-fn tool_choice_to_openai(tc: &crate::types::ToolChoice) -> serde_json::Value {
+fn tool_choice_to_openai(tc: &ToolChoice) -> serde_json::Value {
     match tc {
-        crate::types::ToolChoice::Auto => serde_json::json!("auto"),
-        crate::types::ToolChoice::None => serde_json::json!("none"),
-        crate::types::ToolChoice::Required => serde_json::json!("required"),
-        crate::types::ToolChoice::Named(name) => {
+        ToolChoice::Auto => serde_json::json!("auto"),
+        ToolChoice::None => serde_json::json!("none"),
+        ToolChoice::Required => serde_json::json!("required"),
+        ToolChoice::Named(name) => {
             serde_json::json!({"type":"function","function":{"name": name}})
         }
     }
 }
 
-pub use crate::error::MAX_ERROR_BODY_BYTES;
-
 /// OpenAI-compatible error bodies carry the diagnosis under `error`; a miss
 /// or a blank falls through to the raw-body dump in `error_from_response`.
 fn openai_error_message(raw: &serde_json::Value) -> Option<String> {
-    crate::error::json_message(raw, &["error"])
-}
-
-async fn error_from_response(provider: &str, resp: reqwest::Response) -> Error {
-    crate::error::error_from_response(provider, resp, openai_error_message).await
+    json_message(raw, &["error"])
 }
 
 fn parse_finish_reason(s: &str) -> FinishReason {
@@ -718,7 +723,7 @@ fn parse_openai_chat_response(provider: &str, raw: serde_json::Value) -> Result<
                 .unwrap_or("{}")
                 .to_owned();
             if !name.is_empty() {
-                message.tool_calls.push(crate::types::ToolCall {
+                message.tool_calls.push(ToolCall {
                     id,
                     name,
                     arguments,
@@ -747,7 +752,7 @@ fn parse_openai_chat_response(provider: &str, raw: serde_json::Value) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Reasoning, ReasoningEffort};
+    use scoville_domain::chat::{Reasoning, ReasoningEffort};
     use serde_json::json;
 
     fn provider() -> OpenAiCompatibleProvider {

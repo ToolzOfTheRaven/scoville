@@ -9,13 +9,12 @@
 //! Providers are held as `Arc<dyn InferenceProvider>`, so a backend a harness
 //! wrote itself sits alongside the built-ins with no special case.
 
-use crate::{
+use scoville_domain::{
+    auth::{AuthStatus, LoginAction, LoginOptions, ProviderInfo},
+    chat::{ChatRequest, ChatResponse, ModelInfo},
     cost::{CostGap, ModelPricing, UsageCost, calculate_cost},
     error::{Error, Result},
-    provider::{
-        AuthProvider, AuthStatus, InferenceProvider, LoginAction, LoginOptions, ProviderInfo,
-    },
-    types::{ChatRequest, ChatResponse, ModelInfo},
+    port::{AuthProvider, InferenceProvider},
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -83,13 +82,6 @@ impl Client {
             .or_default()
             .insert(model.into(), pricing);
         self
-    }
-
-    /// Register a local inference server from a [`crate::providers::LocalProfile`].
-    #[cfg(feature = "local")]
-    pub fn register_local(&mut self, profile: crate::providers::LocalProfile) -> Result<&mut Self> {
-        self.register_provider(profile.into_provider()?);
-        Ok(self)
     }
 
     /// Set the default provider id.
@@ -160,7 +152,7 @@ impl Client {
         &self,
         provider: Option<&str>,
         request: ChatRequest,
-    ) -> Result<crate::streaming::EventStream> {
+    ) -> Result<scoville_domain::port::EventStream> {
         self.provider_or_default(provider)?
             .chat_stream(request)
             .await
@@ -260,211 +252,11 @@ impl Client {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::{ChatRequest, ChatResponse, FinishReason, Message, ModelInfo, Usage};
-    use async_trait::async_trait;
-
-    struct Dummy;
-
-    #[async_trait]
-    impl InferenceProvider for Dummy {
-        fn id(&self) -> &str {
-            "dummy"
-        }
-        async fn list_models(&self) -> Result<Vec<ModelInfo>> {
-            Ok(vec![ModelInfo {
-                id: "dummy-model".into(),
-                display_name: None,
-                context_window: None,
-                max_output_tokens: None,
-                capabilities: vec![],
-                owned_by: None,
-                raw: None,
-            }])
-        }
-        async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
-            let text = request
-                .messages
-                .last()
-                .map(|m| m.content.text())
-                .unwrap_or_default();
-            Ok(ChatResponse {
-                provider: "dummy".into(),
-                model: request.model.unwrap_or_else(|| "dummy-model".into()),
-                message: Message::assistant(format!("echo: {text}")),
-                finish_reason: Some(FinishReason::Stop),
-                usage: Usage::default(),
-                raw: None,
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn register_and_chat() {
-        let mut client = Client::new();
-        client.register_provider(Dummy);
-        let resp = client
-            .chat(None, ChatRequest::new(vec![Message::user("hi")]))
-            .await
-            .unwrap();
-        assert_eq!(resp.text(), "echo: hi");
-        assert_eq!(client.default_provider(), Some("dummy"));
-    }
-
-    #[test]
-    fn estimate_cost_needs_pricing_and_tokens() {
-        let mut client = Client::new();
-        client.register_provider(Dummy);
-        client.register_pricing("dummy", "dummy-model", ModelPricing::new(3.0, 15.0));
-        let priced = ChatResponse {
-            provider: "dummy".into(),
-            model: "dummy-model".into(),
-            message: Message::assistant("ok"),
-            finish_reason: Some(FinishReason::Stop),
-            usage: Usage {
-                prompt_tokens: Some(1_000_000),
-                completion_tokens: Some(0),
-                total_tokens: Some(1_000_000),
-                cache_read_tokens: None,
-                cache_write_tokens: None,
-            },
-            raw: None,
-        };
-        let cost = client.estimate_cost(&priced).expect("cost");
-        assert!((cost.total - 3.0).abs() < 1e-12);
-        // Unregistered model: honest None, not an error.
-        let unpriced = ChatResponse {
-            model: "some-other-model".into(),
-            ..priced
-        };
-        assert_eq!(client.estimate_cost(&unpriced), None);
-    }
-
-    /// The two ways a call goes unpriced are different problems: a model nobody
-    /// registered versus a provider that stayed quiet about tokens. `cost_gap`
-    /// must tell them apart instead of collapsing both into `None`.
-    #[test]
-    fn cost_gap_distinguishes_an_unpriced_model_from_silent_tokens() {
-        let mut client = Client::new();
-        client.register_pricing("dummy", "priced-model", ModelPricing::new(3.0, 15.0));
-        let mut response = ChatResponse {
-            provider: "dummy".into(),
-            model: "priced-model".into(),
-            message: Message::assistant("ok"),
-            finish_reason: Some(FinishReason::Stop),
-            usage: Usage::default(),
-            raw: None,
-        };
-
-        // Priced model, no tokens: nothing to multiply, and it says so.
-        assert_eq!(client.cost_gap(&response), Some(CostGap::NoTokensReported));
-
-        // Same silent response, model nobody priced: an unregistered gap.
-        response.model = "not-registered".into();
-        assert_eq!(
-            client.cost_gap(&response),
-            Some(CostGap::UnpricedModel {
-                provider: "dummy".into(),
-                model: "not-registered".into(),
-            })
-        );
-
-        // Tokens arrive: no gap at all.
-        response.model = "priced-model".into();
-        response.usage.prompt_tokens = Some(1_000);
-        assert_eq!(client.cost_gap(&response), None);
-        assert!(client.estimate_cost(&response).is_some());
-    }
-
-    #[test]
-    fn resolve_pricing_returns_registered_rates() {
-        let mut client = Client::new();
-        client.register_pricing("dummy", "dummy-model", ModelPricing::new(7.0, 7.0));
-        let pricing = client
-            .resolve_pricing("dummy", "dummy-model")
-            .expect("registered pricing");
-        assert_eq!(pricing.input, 7.0);
-    }
-
-    #[test]
-    fn unpriced_local_provider_still_costs_nothing() {
-        let client = Client::new();
-        // Local backends ship unpriced: honesty over a convenient zero.
-        assert_eq!(client.resolve_pricing("ollama", "llama3"), None);
-    }
-
-    /// Listings pass through untouched: the client never rewrites what a
-    /// backend said, so a blank window stays blank instead of being guessed.
-    #[tokio::test]
-    async fn listings_pass_through_without_guessing() {
-        struct Listing;
-
-        #[async_trait]
-        impl InferenceProvider for Listing {
-            fn id(&self) -> &str {
-                "listing"
-            }
-            async fn list_models(&self) -> Result<Vec<ModelInfo>> {
-                Ok(vec![
-                    ModelInfo {
-                        id: "blank-model".into(),
-                        display_name: None,
-                        context_window: None,
-                        max_output_tokens: None,
-                        capabilities: vec![],
-                        owned_by: None,
-                        raw: None,
-                    },
-                    ModelInfo {
-                        id: "reported-model".into(),
-                        display_name: None,
-                        context_window: Some(123_456),
-                        max_output_tokens: None,
-                        capabilities: vec![],
-                        owned_by: None,
-                        raw: None,
-                    },
-                ])
-            }
-            async fn chat(&self, _request: ChatRequest) -> Result<ChatResponse> {
-                unreachable!("listing test never chats")
-            }
-        }
-
-        let mut client = Client::new();
-        client.register_provider(Listing);
-        let models = client.list_models(None).await.expect("models");
-
-        // What the backend said, exactly — nothing filled in, nothing guessed.
-        assert_eq!(models[0].context_window, None);
-        assert_eq!(models[0].max_output_tokens, None);
-        assert_eq!(models[1].context_window, Some(123_456));
-        assert_eq!(models[1].max_output_tokens, None);
-    }
-}
-
-impl std::fmt::Debug for Client {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Client")
-            .field("providers", &self.provider_ids())
-            .field("default_provider", &self.default_provider)
-            .field(
-                "priced_models",
-                &self.pricing.values().map(|m| m.len()).sum::<usize>(),
-            )
-            .finish()
-    }
-}
-
-/// A convenient snapshot for embedding into an existing harness.
+/// Snapshot of providers, models and auth status for harness UIs.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HarnessSnapshot {
     pub default_provider: Option<String>,
     pub providers: Vec<ProviderInfo>,
-    /// provider id -> models or error string
-    pub models: BTreeMap<String, std::result::Result<Vec<ModelInfo>, String>>,
-    /// provider id -> auth status or error string
-    pub auth: BTreeMap<String, std::result::Result<AuthStatus, String>>,
+    pub models: std::collections::BTreeMap<String, std::result::Result<Vec<ModelInfo>, String>>,
+    pub auth: std::collections::BTreeMap<String, std::result::Result<AuthStatus, String>>,
 }

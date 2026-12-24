@@ -1,12 +1,12 @@
 //! SSE streaming primitives shared by built-in streaming providers.
 
-use crate::{
-    Result,
-    types::{ChatResponse, FinishReason, Message, StreamEvent, ToolCall, Usage},
-};
 use bytes::Bytes;
 use futures_core::Stream;
 use futures_util::StreamExt;
+use scoville_domain::{
+    chat::{ChatResponse, FinishReason, Message, StreamEvent, ToolCall, Usage},
+    error::{Error, Result},
+};
 use std::{collections::BTreeMap, pin::Pin};
 
 /// Boxed stream of unified stream events.
@@ -133,15 +133,16 @@ impl SseDecoder {
 }
 
 /// Convert a byte stream into decoded SSE events.
-pub fn sse_events<S>(stream: S) -> impl Stream<Item = Result<SseEvent>> + Send + 'static
+pub fn sse_events<S, E>(stream: S) -> impl Stream<Item = Result<SseEvent>> + Send + 'static
 where
-    S: Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Send + 'static,
+    S: Stream<Item = std::result::Result<Bytes, E>> + Send + 'static,
+    E: std::fmt::Display + Send + Sync + 'static,
 {
     async_stream::try_stream! {
         let mut decoder = SseDecoder::default();
         let mut byte_stream = Box::pin(stream);
         while let Some(chunk) = byte_stream.next().await {
-            let chunk = chunk?;
+            let chunk = chunk.map_err(|e| Error::Http(e.to_string()))?;
             for event in decoder.push_bytes(&chunk) {
                 yield event;
             }
@@ -163,25 +164,25 @@ where
 /// and the warnings channel. That split is why `finish` takes `usage` instead
 /// of guessing at it.
 #[derive(Debug, Default)]
-pub(crate) struct StreamAccumulator {
+pub struct StreamAccumulator {
     text: String,
     reasoning: String,
     tool_calls: BTreeMap<usize, ToolCall>,
     /// Model reported by the stream; [`finish`] falls back to `"unknown"`.
-    pub(crate) model: Option<String>,
-    pub(crate) finish_reason: Option<FinishReason>,
+    pub model: Option<String>,
+    pub finish_reason: Option<FinishReason>,
     /// Last raw payload seen, preserved on the response like a non-stream call.
-    pub(crate) raw: Option<serde_json::Value>,
+    pub raw: Option<serde_json::Value>,
 }
 
 impl StreamAccumulator {
     /// Append a visible-text delta.
-    pub(crate) fn push_text(&mut self, delta: &str) {
+    pub fn push_text(&mut self, delta: &str) {
         self.text.push_str(delta);
     }
 
     /// Append a reasoning/thinking delta.
-    pub(crate) fn push_reasoning(&mut self, delta: &str) {
+    pub fn push_reasoning(&mut self, delta: &str) {
         self.reasoning.push_str(delta);
     }
 
@@ -191,7 +192,7 @@ impl StreamAccumulator {
     /// chunks carry argument fragments only. Both providers stream in this
     /// shape, so one entry point keeps the map consistent — and index gaps
     /// produce no placeholder calls, unlike a resized `Vec`.
-    pub(crate) fn push_tool_call(
+    pub fn push_tool_call(
         &mut self,
         index: usize,
         id: Option<&str>,
@@ -216,7 +217,7 @@ impl StreamAccumulator {
     /// calls, reasoning when any arrived, and the stream's model (or
     /// `"unknown"`). Usage and provider id are the caller's — see the type
     /// docs for why.
-    pub(crate) fn finish(self, provider: &str, usage: Usage) -> ChatResponse {
+    pub fn finish(self, provider: &str, usage: Usage) -> ChatResponse {
         let mut message = Message::assistant(self.text);
         message.tool_calls = self.tool_calls.into_values().collect();
         if !self.reasoning.is_empty() {

@@ -1,0 +1,17 @@
+[package]
+name = "scoville-domain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Scoville domain: value objects, ports, and pure business rules for local AI inference."
+
+[features]
+default = []
+streaming = ["dep:futures-core"]
+
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+futures-core = { workspace = true, optional = true }

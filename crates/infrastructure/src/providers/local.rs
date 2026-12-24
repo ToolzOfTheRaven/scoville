@@ -4,11 +4,9 @@
 //! [`OpenAiCompatibleProvider`], so local backends work seamlessly with the
 //! unified [`crate::Client`] chat/streaming API.
 
+use super::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 use crate::redact::redacted_debug;
-use crate::{
-    Error, Result,
-    providers::{OpenAiCompatibleConfig, OpenAiCompatibleProvider},
-};
+use scoville_domain::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use url::Url;
@@ -169,7 +167,8 @@ impl LocalProfile {
 
     /// Full URL of the backend's health endpoint.
     pub fn health_url(&self) -> Result<String> {
-        let mut url = Url::parse(&self.base_url)?;
+        let mut url =
+            Url::parse(&self.base_url).map_err(|e| Error::Config(format!("url error: {e}")))?;
         url.set_path(self.backend.health_path());
         url.set_query(None);
         Ok(url.to_string())
@@ -201,7 +200,8 @@ impl LocalProfile {
         let health_url = self.health_url()?;
         let http = reqwest::Client::builder()
             .timeout(Duration::from_millis(self.probe_timeout_ms))
-            .build()?;
+            .build()
+            .map_err(super::http::map_reqwest)?;
         let response = match http.get(&health_url).send().await {
             Ok(resp) => resp,
             Err(err) => {
