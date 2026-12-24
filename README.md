@@ -396,14 +396,13 @@ client.register_provider(MyProvider);
 
 ## Architecture
 
-Scoville is intentionally small and modular:
+This repository is a small Cargo workspace. The published crate is **`scoville`**
+(`crates/api`), which re-exports a stable facade over internal layers:
 
-- `types` — unified request/response/model/auth/stream-event data structures
-- `provider` — core traits (`InferenceProvider`, `AuthProvider`)
-- `providers::*` — built-in provider adapters, shared HTTP plumbing, and local profiles
-- `streaming` — SSE decoder and shared streaming primitives (`streaming` feature)
-- `client` — provider registry, routing, streaming, and harness snapshot helpers
-- `error` — typed error surface
+- `crates/domain` (`scoville-domain`) — value objects, ports (`InferenceProvider`, `AuthProvider`), and pure rules (cost/context/error)
+- `crates/application` (`scoville-application`) — use cases/orchestration (`Client` registry, routing, snapshot, cost resolution)
+- `crates/infrastructure` (`scoville-infrastructure`) — adapters (OpenAI-compatible HTTP provider, SSE, local profiles/discovery)
+- `crates/api` (`scoville`) — public facade and backward-compatible module paths (`types`, `provider`, `providers`, `streaming`, `client`, `error`)
 
 This keeps the core API stable while allowing provider-specific implementations (including SDK-based adapters) to evolve independently.
 

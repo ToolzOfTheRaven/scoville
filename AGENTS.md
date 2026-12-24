@@ -24,27 +24,44 @@ existing "harness" that registers providers and sends a `ChatRequest`.
 
 ## 2. Repo map
 
+Workspace (Cargo resolver v2). The published crate is **`scoville`** (`crates/api`);
+internal layers are separate crates.
+
 ```
-Cargo.toml            feature flags + [[example]]/[[test]] wiring  <-- read first
-README.md             user-facing docs; keep in sync when API changes
-CHANGELOG.md          local-only session artifact (gitignored); release notes carry history
-examples/basic.rs     required-features = ["native-providers"]
-examples/features.rs  required-features = ["full"]
-src/
-  lib.rs              crate docs + re-exports (the public surface)
-  types.rs            unified ChatRequest/ChatResponse/Message/StreamEvent/ModelInfo/ContextGauge
-  provider.rs         traits: InferenceProvider, AuthProvider + ProviderInfo/LoginAction/AuthStatus
-  client.rs           Client registry, routing, harness_snapshot, cost resolution
-  cost.rs             ModelPricing/PriceTier/UsageCost + calculate_cost (pure math),
-                      CostGap (why a call went unpriced), CostLedger (session total)
-  error.rs            Error enum (thiserror) + Result alias + error_from_response/json_message
-  streaming.rs        SSE decoder (feature = streaming)
-  redact.rs           redacted_debug! macro for credential-bearing types (private)
-  providers/
-    mod.rs            re-exports, cfg gates
-    http.rs           shared HTTP plumbing: client builder, URL joining (/v1 dedup), headers, SSE preamble
-    openai_compatible.rs  the workhorse — most local backends are this
-    local.rs          feature = local; profiles, health checks, discovery
+Cargo.toml                 workspace manifest + shared deps/metadata
+README.md                  user-facing docs; keep in sync when API changes
+CHANGELOG.md               local-only session artifact (gitignored); release notes carry history
+examples/basic.rs          required-features = ["native-providers"] (wired from crates/api)
+examples/features.rs       required-features = ["full"]
+crates/
+  domain/                  pure value objects, ports, business rules (no HTTP/runtime)
+    src/
+      lib.rs
+      auth.rs              AuthStatus/LoginAction/ProviderInfo
+      chat.rs              ChatRequest/Response/Message/StreamEvent/ModelInfo/...
+      context.rs           ContextGauge/ModelLimits (re-exported)
+      cost.rs              ModelPricing/PriceTier/UsageCost/calculate_cost/CostGap/CostLedger
+      error.rs             Error/Result
+      port.rs              InferenceProvider/AuthProvider + EventStream alias
+  application/             use-case orchestration over domain ports
+    src/
+      lib.rs
+      client.rs            Client registry, routing, harness_snapshot, cost resolution
+  infrastructure/          adapters implementing domain ports
+    src/
+      lib.rs
+      error.rs             HTTP/body/error mapping -> domain::Error
+      redact.rs            redacted_debug! macro for credential-bearing types (private)
+      streaming.rs         SSE decoder + sse_events (feature = streaming)
+      providers/
+        mod.rs             re-exports, cfg gates
+        http.rs            shared HTTP plumbing: client builder, URL joining (/v1 dedup), headers, SSE preamble
+        openai_compatible.rs  the workhorse — OpenAI-compatible chat completions
+        local.rs           feature = local; profiles, health checks, discovery
+  api/                     stable public facade crate published as `scoville`
+    src/
+      lib.rs               crate docs + re-exports + backward-compatible module paths
+      client_facade.rs     thin facade over application::Client (+ register_local convenience)
  tests/
   common/mod.rs            shared hand-rolled TCP servers (spawn_json_server/spawn_raw_server/spawn_sequence_server, sse)
   integration_http.rs      required-features = ["native-providers"]
@@ -65,8 +82,9 @@ cargo test --all-features      # everything, including the README doctests
 cargo run --example basic
 ```
 
-The README's `rust` blocks are compiled as doctests: `src/lib.rs` pulls it in with
-`#[cfg(doctest)] #[doc = include_str!("../README.md")] pub struct ReadmeExamples;`,
+The README's `rust` blocks are compiled as doctests: `crates/api/src/lib.rs` pulls
+the repo-root README in with
+`#[cfg(doctest)] #[doc = include_str!("../../../README.md")] pub struct ReadmeExamples;`,
 gated on the features the examples reach for (`native-providers`, `streaming`,
 `local`), so only `--all-features` checks them. Editing a README
 example is therefore an API change — a snippet that stops compiling fails
@@ -91,27 +109,33 @@ catch that. Always check `--no-default-features` combinations.
 
 ### Feature flags
 
+Feature flags are defined on the published facade crate (`crates/api/Cargo.toml`)
+and forwarded to internal crates as needed.
+
 | Flag | Implies | Gates |
 |---|---|---|
-| `native-providers` | — (default) | `reqwest`-based providers: `src/providers/http.rs` + `openai_compatible.rs` |
-| `streaming` | `native-providers` | SSE, `Client::chat_stream`, `InferenceProvider::chat_stream` |
-| `local` | `native-providers` | `LocalProfile`, health checks, discovery |
+| `native-providers` | — (default) | reqwest-backed adapters: `crates/infrastructure/src/providers/{http,openai_compatible}.rs` |
+| `streaming` | `native-providers` | SSE, `Client::chat_stream`, `InferenceProvider::chat_stream`, `crates/infrastructure/src/streaming.rs` |
+| `local` | `native-providers` | `LocalProfile`, health checks, discovery (`crates/infrastructure/src/providers/local.rs`) |
 | `full` | all of the above | convenience |
 
 Rules when editing:
 
-- Every provider module sits behind `native-providers` (or `full`). If a file
-  uses `scoville::providers::...`, it needs one of those declared.
-- Any new module gated behind a feature must be added to `src/lib.rs` **and**
-  re-exported from `src/providers/mod.rs` if it is a provider.
-- New `[[example]]` / `[[test]]` targets need `required-features` set, or they
-  break the `--no-default-features` build. See §7.
+- Every provider module sits behind `native-providers` (or `full`) at the
+  infrastructure layer and is re-exported through `crates/api` only when that
+  feature is enabled.
+- A new provider module must be wired in `crates/infrastructure/src/providers/mod.rs`,
+  exported by `crates/infrastructure/src/lib.rs` as appropriate, and re-exported by
+  `crates/api/src/lib.rs` (the stable facade) when it is part of the public API.
+- New `[[example]]` / `[[test]]` targets need `required-features` set in
+  `crates/api/Cargo.toml`, or they break the `--no-default-features` build. See §7.
 
 ---
 
 ## 4. The core contract
 
-Everything hangs off two traits in `src/provider.rs`.
+Everything hangs off two traits in `crates/domain/src/port.rs` (re-exported by
+`crates/api` as `InferenceProvider` / `AuthProvider`).
 
 ```rust
 #[async_trait]
@@ -138,9 +162,9 @@ implementation returning `Error::Unsupported(...)`. Never invent a capability a
 provider does not have. A provider that cannot enumerate models returns an empty
 `Vec`, not an error.
 
-`Client` holds two parallel maps keyed by provider id:
-`providers: BTreeMap<String, Arc<dyn InferenceProvider>>` and
-`auth: BTreeMap<String, Arc<dyn AuthProvider>>`. Register with
+`Client` (application layer, re-exported by the facade) holds two parallel maps
+keyed by provider id: `providers: BTreeMap<String, Arc<dyn InferenceProvider>>`
+and `auth: BTreeMap<String, Arc<dyn AuthProvider>>`. Register with
 `register_provider` (inference only) or `register_auth_provider` (both).
 The **first registered provider becomes the default**; `set_default_provider`
 overrides it and errors with `ProviderNotFound` on an unknown id.
@@ -190,18 +214,18 @@ overrides it and errors with `ProviderNotFound` on an unknown id.
   waits. See `DEFAULT_PROBE_TIMEOUT_MS` / `DEFAULT_POLL_INTERVAL_MS` in `local.rs`.
 
 **Docs**
-- Public items get `///` docs. `src/lib.rs` carries the crate-level docs and a
-  `no_run` quick-start snippet — if you change the public API, update it, because
-  `cargo test` compiles doctests.
+- Public items get `///` docs. `crates/api/src/lib.rs` carries the crate-level docs
+  and the README doctest hook — if you change the public API, update it, because
+  `cargo test --all-features` compiles README doctests.
 
 ---
 
 ## 6. Adding a provider — checklist
 
-1. New file `src/providers/<name>.rs`.
+1. New file `crates/infrastructure/src/providers/<name>.rs`.
 2. `<Name>Config` with `Default` + `with_*` builders + `from_env()` if it reads env vars.
 3. `<Name>Provider` struct; implement `InferenceProvider` (and `AuthProvider`
-   when it has credentials).
+   when it has credentials) from `scoville_domain`.
 4. `id()` returns a stable lowercase string — it is the registry key and shows up
    in `HarnessSnapshot`. Changing it is a breaking change.
 5. Separate the wire format from the unified types: a `build_*_body()` that goes
@@ -215,10 +239,11 @@ overrides it and errors with `ProviderNotFound` on an unknown id.
 8. Unknown/provider-specific request fields go through `ChatRequest.extra`, not a
    new field on `ChatRequest`.
 9. Implement `chat_stream` only if the API streams; otherwise leave the default.
-10. Gate the module in `src/providers/mod.rs` + re-export; gate in `src/lib.rs` if
-   it needs a new feature flag.
+10. Gate/export the module in `crates/infrastructure/src/providers/mod.rs` and
+    `crates/infrastructure/src/lib.rs`; re-export through `crates/api/src/lib.rs`
+    when it is public API. Add a feature flag only when the capability needs one.
 11. Add integration tests in `tests/` (reuse the shared servers in
-   `tests/common/mod.rs`) and a row to the README provider table.
+    `tests/common/mod.rs`) and a row to the README provider table.
 
 ---
 
@@ -236,7 +261,7 @@ overrides it and errors with `ProviderNotFound` on an unknown id.
 - Prefer asserting on the **captured request** (headers, path, body) — that is
   how provider wire-format regressions get caught.
 - Tests that need a feature flag must be declared with `required-features` in
-  `Cargo.toml`.
+  `crates/api/Cargo.toml` (the facade crate owns example/test target wiring).
 
 ### Invariants (do not reintroduce)
 
@@ -305,15 +330,16 @@ overrides it and errors with `ProviderNotFound` on an unknown id.
 
 | Task | Start here |
 |---|---|
-| New provider | `src/providers/openai_compatible.rs` (simplest full example) |
-| Streaming behaviour | `src/streaming.rs`, then `openai_compatible.rs::stream_response` |
-| Auth / login flow | `src/provider.rs` (traits), `openai_compatible.rs::auth_status` (the only impl) |
-| Local server discovery | `src/providers/local.rs` |
-| Public API change | `src/lib.rs` re-exports + README + doctest (README blocks are compiled — see §3) |
-| Prices / cost estimation | `src/cost.rs` (math), `src/client.rs::register_pricing` / `resolve_pricing` (the only rate source) |
-| Context limits / window gauge | `src/types.rs` (`ModelLimits`, `ContextGauge::new`) — the harness supplies the window it configured |
-| Wire-format bug | the `build_*_body` / `parse_*_response` fns + `providers/http.rs`, then `tests/common/mod.rs` |
-| Feature-flag breakage | `Cargo.toml` + the matrix in §3 |
+| New provider | `crates/infrastructure/src/providers/openai_compatible.rs` (simplest full example) |
+| Streaming behaviour | `crates/infrastructure/src/streaming.rs`, then `openai_compatible.rs::stream_response` |
+| Auth / login flow | `crates/domain/src/port.rs` + `crates/domain/src/auth.rs`, then `openai_compatible.rs::auth_status` (the only impl) |
+| Local server discovery | `crates/infrastructure/src/providers/local.rs` |
+| Public API change | `crates/api/src/lib.rs` re-exports + README + doctest (README blocks are compiled — see §3) |
+| Client/registry behavior | `crates/application/src/client.rs` (logic) and `crates/api/src/client_facade.rs` (facade) |
+| Prices / cost estimation | `crates/domain/src/cost.rs` (math), `crates/application/src/client.rs::register_pricing` / `resolve_pricing` |
+| Context limits / window gauge | `crates/domain/src/chat.rs` (`ModelLimits`, `ContextGauge::new`) — the harness supplies the window it configured |
+| Wire-format bug | the `build_*_body` / `parse_*_response` fns + `crates/infrastructure/src/providers/http.rs`, then `tests/common/mod.rs` |
+| Feature-flag breakage | workspace `Cargo.toml`, `crates/api/Cargo.toml`, and the matrix in §3 |
 | Cutting a release | §10 below |
 
 ---
@@ -322,9 +348,10 @@ overrides it and errors with `ProviderNotFound` on an unknown id.
 
 Run these in order. Skipping step 3 is how a release ships broken.
 
-1. **Bump `version`** in `Cargo.toml`. Plain `X.Y.Z` — no pre-release suffixes.
-   For `0.x`, `scoville = "0.1"` matches any `0.1.x`, so README snippets may pin
-   the minor; name the exact patch only when demoing a fix that landed in it.
+1. **Bump `version`** in the workspace `Cargo.toml` (`[workspace.package]`).
+   Plain `X.Y.Z` — no pre-release suffixes. For `0.x`, `scoville = "0.1"` matches
+   any `0.1.x`, so README snippets may pin the minor; name the exact patch only
+   when demoing a fix that landed in it.
 2. **Write the release notes** — `CHANGELOG.md` is a local-only drafting
    artifact (gitignored). Move entries into a dated section, then carry that
    section into the GitHub release notes — that is the history users see.
