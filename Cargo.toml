@@ -8,15 +8,15 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/ToolzOfTheRaven/scoville"
 
 [workspace.dependencies]
-scoville-domain = { path = "crates/domain", version = "0.1.8" }
-scoville-application = { path = "crates/application", version = "0.1.8" }
-scoville-infrastructure = { path = "crates/infrastructure", version = "0.1.8" }
+scoville-domain = { path = "crates/domain", version = "0.1.9" }
+scoville-application = { path = "crates/application", version = "0.1.9" }
+scoville-infrastructure = { path = "crates/infrastructure", version = "0.1.9" }
 
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }

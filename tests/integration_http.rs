@@ -10,13 +10,94 @@ use common::{spawn_json_server, spawn_raw_server};
 use scoville::{
     AuthProvider, AuthState, Client, InferenceProvider, LoginOptions,
     providers::{OpenAiCompatibleConfig, OpenAiCompatibleProvider},
-    types::{ChatRequest, Message},
+    types::{ChatRequest, Content, ContentPart, Message, ToolChoice, ToolDefinition},
 };
 use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+
+/// The OpenAI-compatible wire mapping must preserve the structured request:
+/// auth, custom headers, tool schema, tool choice, and multimodal parts.
+#[tokio::test]
+async fn openai_compatible_chat_sends_headers_tools_and_multimodal_parts() {
+    let (base_url, handle) = spawn_json_server(
+        200,
+        json!({
+            "model": "vision-model",
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_7",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{\"q\":\"rust\"}"}
+                    }]
+                }
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+        }),
+    )
+    .await;
+
+    let provider = OpenAiCompatibleProvider::new(
+        OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
+            .with_api_key("secret-key")
+            .with_header("X-Test", "1")
+            .with_default_model("vision-model"),
+    )
+    .expect("provider");
+
+    let mut request = ChatRequest::new(vec![Message::user(Content::Parts(vec![
+        ContentPart::Text {
+            text: "look".into(),
+        },
+        ContentPart::ImageUrl {
+            url: "data:image/png;base64,QUJD".into(),
+        },
+    ]))])
+    .tool(ToolDefinition {
+        name: "lookup".into(),
+        description: Some("find docs".into()),
+        parameters: json!({"type":"object","properties":{"q":{"type":"string"}}}),
+    });
+    request.tool_choice = Some(ToolChoice::Auto);
+
+    let response = provider.chat(request).await.expect("chat should succeed");
+
+    assert_eq!(
+        response.finish_reason,
+        Some(scoville::types::FinishReason::ToolCalls)
+    );
+    assert_eq!(response.message.tool_calls.len(), 1);
+    assert_eq!(response.message.tool_calls[0].name, "lookup");
+    assert_eq!(response.message.tool_calls[0].arguments, "{\"q\":\"rust\"}");
+
+    let captured = handle.await.expect("captured request");
+    assert_eq!(
+        captured.headers.get("authorization").map(String::as_str),
+        Some("Bearer secret-key")
+    );
+    assert_eq!(
+        captured.headers.get("x-test").map(String::as_str),
+        Some("1")
+    );
+
+    let body = captured.body_json();
+    assert_eq!(body["model"], "vision-model");
+    assert_eq!(body["messages"][0]["role"], "user");
+    assert_eq!(body["messages"][0]["content"][0]["type"], "text");
+    assert_eq!(body["messages"][0]["content"][1]["type"], "image_url");
+    assert_eq!(
+        body["messages"][0]["content"][1]["image_url"]["url"],
+        "data:image/png;base64,QUJD"
+    );
+    assert_eq!(body["tools"][0]["function"]["name"], "lookup");
+    assert_eq!(body["tool_choice"], "auto");
+}
 
 #[tokio::test]
 async fn openai_compatible_chat_maps_request_and_response() {
@@ -145,6 +226,328 @@ async fn client_routes_requests_and_builds_harness_snapshot() {
     assert!(missing.is_err());
 }
 
+/// `Client` is the harness entry point: it routes by id, reports cost gaps
+/// honestly, and surfaces a snapshot for UIs.
+#[tokio::test]
+async fn client_estimates_cost_and_reports_gaps() {
+    let (base_url, _handle) = spawn_json_server(
+        200,
+        json!({
+            "model": "priced-model",
+            "choices": [{"finish_reason": "stop", "message": {"role":"assistant","content":"ok"}}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500}
+        }),
+    )
+    .await;
+
+    let mut client = Client::new();
+    client.register_provider(
+        OpenAiCompatibleProvider::new(
+            OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
+                .with_default_model("priced-model"),
+        )
+        .expect("provider"),
+    );
+
+    let response = client
+        .chat(None, ChatRequest::new(vec![Message::user("hello")]))
+        .await
+        .expect("chat");
+
+    // No pricing registered => honest gap, not a fake zero.
+    assert!(client.estimate_cost(&response).is_none());
+    let gap = client.cost_gap(&response).expect("gap");
+    assert!(gap.to_string().contains("local/priced-model"));
+
+    client.register_pricing(
+        "local",
+        "priced-model",
+        scoville::ModelPricing::new(3.0, 15.0),
+    );
+    let cost = client.estimate_cost(&response).expect("priced");
+    assert!((cost.input - 0.003).abs() < 1e-12);
+    assert!((cost.output - 0.0075).abs() < 1e-12);
+    assert!((cost.total - 0.0105).abs() < 1e-12);
+    assert!(client.cost_gap(&response).is_none());
+    assert_eq!(client.default_provider(), Some("local"));
+    assert_eq!(client.provider_ids(), vec!["local".to_string()]);
+}
+
+/// A priced model with no token report is a different gap than an unpriced model.
+#[tokio::test]
+async fn client_distinguishes_unpriced_model_from_missing_usage() {
+    let (base_url, _handle) = spawn_json_server(
+        200,
+        json!({
+            "model": "silent-model",
+            "choices": [{"finish_reason": "stop", "message": {"role":"assistant","content":"ok"}}]
+        }),
+    )
+    .await;
+
+    let mut client = Client::new();
+    client.register_provider(
+        OpenAiCompatibleProvider::new(
+            OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
+                .with_default_model("silent-model"),
+        )
+        .expect("provider"),
+    );
+    client.register_pricing(
+        "local",
+        "silent-model",
+        scoville::ModelPricing::new(1.0, 2.0),
+    );
+
+    let response = client
+        .chat(None, ChatRequest::new(vec![Message::user("hello")]))
+        .await
+        .expect("chat");
+
+    assert!(client.estimate_cost(&response).is_none());
+    let gap = client.cost_gap(&response).expect("gap");
+    assert!(gap.to_string().contains("no billable tokens"));
+}
+
+/// The harness snapshot reports providers, per-provider model results, and auth.
+#[tokio::test]
+async fn client_harness_snapshot_surfaces_models_and_auth() {
+    let (base_url, _handle) = spawn_json_server(
+        200,
+        json!({"data": [{"id": "model-a", "owned_by": "local"}]}),
+    )
+    .await;
+
+    let mut client = Client::new();
+    client.register_auth_provider(
+        OpenAiCompatibleProvider::new(
+            OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
+                .with_auth_hint("No auth required"),
+        )
+        .expect("provider"),
+    );
+
+    let snapshot = client.harness_snapshot().await;
+    assert_eq!(snapshot.default_provider.as_deref(), Some("local"));
+    assert!(snapshot.providers.iter().any(|p| p.id == "local"));
+    let models = snapshot.models.get("local").expect("models entry");
+    let models = models.as_ref().expect("models ok");
+    assert_eq!(models[0].id, "model-a");
+    let auth = snapshot.auth.get("local").expect("auth entry");
+    let auth = auth.as_ref().expect("auth ok");
+    assert_eq!(auth.state, AuthState::Unknown);
+}
+
+/// `chat`/`list_models` route to the named provider; unknown ids are errors.
+#[tokio::test]
+async fn client_routes_by_provider_id_and_rejects_unknown() {
+    let (a_url, a_handle) = spawn_json_server(
+        200,
+        json!({"model":"a","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"A"}}],"usage":{"total_tokens":1}}),
+    )
+    .await;
+    let (b_url, b_handle) = spawn_json_server(
+        200,
+        json!({"model":"b","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"B"}}],"usage":{"total_tokens":1}}),
+    )
+    .await;
+
+    let mut client = Client::new();
+    client.register_provider(
+        OpenAiCompatibleProvider::new(
+            OpenAiCompatibleConfig::new("a", "A", format!("{a_url}/v1")).with_default_model("a"),
+        )
+        .expect("a"),
+    );
+    client.register_provider(
+        OpenAiCompatibleProvider::new(
+            OpenAiCompatibleConfig::new("b", "B", format!("{b_url}/v1")).with_default_model("b"),
+        )
+        .expect("b"),
+    );
+    client.set_default_provider("b").expect("default");
+
+    let from_b = client
+        .chat(None, ChatRequest::new(vec![Message::user("hi")]))
+        .await
+        .expect("default b");
+    assert_eq!(from_b.text(), "B");
+
+    let from_a = client
+        .chat(Some("a"), ChatRequest::new(vec![Message::user("hi")]))
+        .await
+        .expect("explicit a");
+    assert_eq!(from_a.text(), "A");
+
+    let a_req = a_handle.await.expect("a req");
+    let b_req = b_handle.await.expect("b req");
+    assert_eq!(a_req.path, "/v1/chat/completions");
+    assert_eq!(b_req.path, "/v1/chat/completions");
+
+    let err = client
+        .chat(Some("missing"), ChatRequest::new(vec![Message::user("x")]))
+        .await
+        .expect_err("missing");
+    assert!(err.to_string().contains("missing"));
+}
+
+/// Request knobs that affect generation must be forwarded verbatim on the wire.
+#[tokio::test]
+async fn openai_compatible_chat_forwards_generation_knobs_and_reasoning() {
+    let (base_url, handle) = spawn_json_server(200, common::openai_chat_response("m", "ok")).await;
+    let provider = OpenAiCompatibleProvider::new(
+        OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
+            .with_default_model("m"),
+    )
+    .expect("provider");
+
+    let mut request = ChatRequest::new(vec![Message::system("rules"), Message::user("hi")])
+        .temperature(0.1)
+        .max_tokens(99);
+    request.top_p = Some(0.9);
+    request.stop = vec!["END".into()];
+    request.response_format = Some(scoville::types::ResponseFormat::JsonObject);
+    request.reasoning = Some(scoville::types::Reasoning::high());
+    // Extra keys must pass through without being dropped.
+    request = request.extra("seed", json!(7));
+
+    let _ = provider.chat(request).await.expect("chat");
+    let body = handle.await.expect("captured").body_json();
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(body["messages"][0]["content"], "rules");
+    assert!((body["temperature"].as_f64().unwrap() - 0.1).abs() < 1e-6);
+    assert!((body["top_p"].as_f64().unwrap() - 0.9).abs() < 1e-6);
+    assert_eq!(body["max_tokens"], 99);
+    assert_eq!(body["stop"], json!(["END"]));
+    assert_eq!(body["response_format"], json!({"type": "json_object"}));
+    assert_eq!(body["reasoning_effort"], "high");
+    assert_eq!(body["seed"], 7);
+}
+
+/// Tool result messages must round-trip as role=tool with tool_call_id.
+#[tokio::test]
+async fn openai_compatible_chat_maps_tool_result_messages() {
+    let (base_url, handle) =
+        spawn_json_server(200, common::openai_chat_response("m", "done")).await;
+    let provider = OpenAiCompatibleProvider::new(
+        OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
+            .with_default_model("m"),
+    )
+    .expect("provider");
+
+    let mut assistant = Message::assistant("");
+    assistant.tool_calls.push(scoville::types::ToolCall {
+        id: "call_1".into(),
+        name: "lookup".into(),
+        arguments: "{\"q\":\"rust\"}".into(),
+    });
+    let _ = provider
+        .chat(ChatRequest::new(vec![
+            Message::user("find rust"),
+            assistant,
+            Message::tool("call_1", "{\"ok\":true}"),
+        ]))
+        .await
+        .expect("chat");
+
+    let body = handle.await.expect("captured").body_json();
+    assert_eq!(body["messages"][1]["role"], "assistant");
+    assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_1");
+    assert_eq!(
+        body["messages"][1]["tool_calls"][0]["function"]["name"],
+        "lookup"
+    );
+    assert_eq!(body["messages"][2]["role"], "tool");
+    assert_eq!(body["messages"][2]["tool_call_id"], "call_1");
+    assert_eq!(body["messages"][2]["content"], "{\"ok\":true}");
+}
+
+/// When model listing is disabled, the configured default model is surfaced.
+#[tokio::test]
+async fn openai_compatible_skip_model_listing_returns_default() {
+    let (base_url, _handle) = spawn_json_server(200, json!({"data": []})).await;
+    let mut config = OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
+        .with_default_model("my-model");
+    config.skip_model_listing = true;
+    let provider = OpenAiCompatibleProvider::new(config).expect("provider");
+
+    let models = provider.list_models().await.expect("models");
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "my-model");
+}
+
+/// Missing model with no default is a config/invalid-request error, not a wire call.
+#[tokio::test]
+async fn openai_compatible_chat_requires_model() {
+    let (base_url, _handle) = spawn_json_server(200, common::openai_chat_response("m", "ok")).await;
+    let provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(
+        "local",
+        "Local",
+        format!("{base_url}/v1"),
+    ))
+    .expect("provider");
+
+    let err = provider
+        .chat(ChatRequest::new(vec![Message::user("hi")]))
+        .await
+        .expect_err("missing model");
+    assert!(err.to_string().contains("no model specified"));
+}
+
+/// Client list_models surfaces per-provider results.
+#[tokio::test]
+async fn client_lists_models_per_provider() {
+    let (a_url, _a) = spawn_json_server(200, json!({"data":[{"id":"ma"}]})).await;
+    let (b_url, _b) = spawn_json_server(500, json!({"error":{"message":"boom"}})).await;
+
+    let mut client = Client::new();
+    client.register_provider(
+        OpenAiCompatibleProvider::new(
+            OpenAiCompatibleConfig::new("a", "A", format!("{a_url}/v1")).with_default_model("ma"),
+        )
+        .expect("a"),
+    );
+    client.register_provider(
+        OpenAiCompatibleProvider::new(
+            OpenAiCompatibleConfig::new("b", "B", format!("{b_url}/v1")).with_default_model("mb"),
+        )
+        .expect("b"),
+    );
+
+    let a = client.list_models(Some("a")).await.expect("a models");
+    assert_eq!(a[0].id, "ma");
+    let b = client.list_models(Some("b")).await;
+    assert!(b.is_err());
+}
+
+/// list_all_models returns per-provider outcomes without failing the whole batch.
+#[tokio::test]
+async fn client_list_all_models_reports_per_provider_results() {
+    let (a_url, _a) = spawn_json_server(200, json!({"data":[{"id":"ma"}]})).await;
+    let (b_url, _b) = spawn_json_server(500, json!({"error":{"message":"boom"}})).await;
+
+    let mut client = Client::new();
+    client.register_provider(
+        OpenAiCompatibleProvider::new(
+            OpenAiCompatibleConfig::new("a", "A", format!("{a_url}/v1")).with_default_model("ma"),
+        )
+        .expect("a"),
+    );
+    client.register_provider(
+        OpenAiCompatibleProvider::new(
+            OpenAiCompatibleConfig::new("b", "B", format!("{b_url}/v1")).with_default_model("mb"),
+        )
+        .expect("b"),
+    );
+
+    let all = client.list_all_models().await;
+    assert_eq!(all.len(), 2);
+    let a_entry = all.iter().find(|(id, _)| id == "a").unwrap();
+    assert!(a_entry.1.as_ref().is_ok_and(|m| m[0].id == "ma"));
+    let b_entry = all.iter().find(|(id, _)| id == "b").unwrap();
+    assert!(b_entry.1.is_err());
+}
+
 #[tokio::test]
 async fn openai_compatible_auth_reports_hint() {
     let provider = OpenAiCompatibleProvider::new(
@@ -162,6 +565,15 @@ async fn openai_compatible_auth_reports_hint() {
         .expect("login");
     let json = serde_json::to_string(&action).expect("json");
     assert!(json.contains("No auth required"));
+
+    // An API key flips status to LoggedIn (no network call needed).
+    let keyed = OpenAiCompatibleProvider::new(
+        OpenAiCompatibleConfig::new("cloud", "Cloud", "http://localhost:8080/v1")
+            .with_api_key("sk-test"),
+    )
+    .expect("provider");
+    let status = keyed.auth_status().await.expect("status");
+    assert_eq!(status.state, AuthState::LoggedIn);
 }
 
 /// A 500 whose body is not JSON must still name its status.

@@ -2,6 +2,12 @@
 //!
 //! Each server captures the exact request (method, path, headers, body) so tests
 //! can assert on what Scoville *emits*, not just how it parses responses.
+//!
+//! The servers are intentionally tiny and dependency-free (no mock framework):
+//! they bind `127.0.0.1:0`, serve a canned response, and return the captured
+//! request. Use [`spawn_json_server`] for the common JSON case, [`spawn_raw_server`]
+//! for non-JSON/SSE payloads, and [`spawn_sequence_server`] when a flow needs
+//! multiple ordered responses.
 
 #![allow(dead_code)]
 

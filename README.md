@@ -52,7 +52,7 @@ All features below are implemented; the second column indicates whether a featur
 
 ```toml
 [dependencies]
-scoville = { version = "0.1.8", features = ["full"] }
+scoville = { version = "0.1.9", features = ["full"] }
 ```
 
 > `scoville = "0.1"` matches any `0.1.x`; the pin above just names the version this README was written against.

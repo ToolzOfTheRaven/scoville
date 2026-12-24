@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use scoville::{
     Client, InferenceProvider, StreamEvent,
     providers::{OpenAiCompatibleConfig, OpenAiCompatibleProvider},
-    types::{ChatRequest, Message},
+    types::{ChatRequest, Content, ContentPart, FinishReason, Message, ToolDefinition},
 };
 use serde_json::json;
 
@@ -418,5 +418,194 @@ async fn disabling_stream_usage_leaves_the_field_off_the_wire() {
     assert!(
         body.get("stream_options").is_none(),
         "an opted-out server must not receive the field"
+    );
+}
+
+/// Streaming must carry tool deltas into a final assembled response, and the
+/// request must include tool definitions / SSE accept header on the wire.
+#[tokio::test]
+async fn openai_compatible_stream_sends_tools_and_assembles_response() {
+    let sse_body = [
+        sse(
+            "message",
+            &json!({
+                "model": "stream-model",
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Thinking"}}]
+            })
+            .to_string(),
+        ),
+        sse(
+            "message",
+            &json!({
+                "model": "stream-model",
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": "{\"q\":\"ru"}
+                }]}}]
+            })
+            .to_string(),
+        ),
+        sse(
+            "message",
+            &json!({
+                "model": "stream-model",
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0,
+                    "function": {"arguments": "st\"}"}
+                }]}}]
+            })
+            .to_string(),
+        ),
+        sse(
+            "message",
+            &json!({
+                "model": "stream-model",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}
+            })
+            .to_string(),
+        ),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+
+    let (base_url, handle) = spawn_raw_server(200, "text/event-stream", sse_body).await;
+    let provider = OpenAiCompatibleProvider::new(
+        OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
+            .with_default_model("stream-model"),
+    )
+    .expect("provider");
+
+    let mut stream = provider
+        .chat_stream(
+            ChatRequest::new(vec![Message::user("find rust docs")]).tool(ToolDefinition {
+                name: "lookup".into(),
+                description: Some("search".into()),
+                parameters: json!({"type":"object","properties":{"q":{"type":"string"}}}),
+            }),
+        )
+        .await
+        .expect("stream");
+
+    let mut done = None;
+    let mut saw_tool_delta = false;
+    while let Some(event) = stream.next().await {
+        let event = event.expect("event");
+        if matches!(event, StreamEvent::ToolCallDelta { .. }) {
+            saw_tool_delta = true;
+        }
+        if let StreamEvent::Done { response } = event {
+            done = Some(response);
+        }
+    }
+    assert!(saw_tool_delta, "expected tool call deltas");
+    let response = done.expect("done response");
+    assert_eq!(response.finish_reason, Some(FinishReason::ToolCalls));
+    assert_eq!(response.text(), "Thinking");
+    assert_eq!(response.message.tool_calls.len(), 1);
+    assert_eq!(response.message.tool_calls[0].name, "lookup");
+    assert_eq!(response.message.tool_calls[0].arguments, "{\"q\":\"rust\"}");
+    assert_eq!(response.usage.total_tokens, Some(5));
+
+    let captured = handle.await.expect("captured request");
+    assert_eq!(
+        captured.headers.get("accept").map(String::as_str),
+        Some("text/event-stream")
+    );
+    let body = captured.body_json();
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["tools"][0]["function"]["name"], "lookup");
+}
+
+/// Client-level stream routing must work and preserve provider identity.
+#[tokio::test]
+async fn client_chat_stream_routes_to_named_provider() {
+    let sse_body = [
+        sse(
+            "message",
+            &json!({
+                "model": "m",
+                "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]
+            })
+            .to_string(),
+        ),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+    let (base_url, _handle) = spawn_raw_server(200, "text/event-stream", sse_body).await;
+
+    let mut client = Client::new();
+    client.register_provider(
+        OpenAiCompatibleProvider::new(
+            OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
+                .with_default_model("m"),
+        )
+        .expect("provider"),
+    );
+
+    let mut stream = client
+        .chat_stream(Some("local"), ChatRequest::new(vec![Message::user("hi")]))
+        .await
+        .expect("stream");
+    let mut text = String::new();
+    let mut provider = None;
+    while let Some(event) = stream.next().await {
+        match event.expect("event") {
+            StreamEvent::TextDelta { delta } => text.push_str(&delta),
+            StreamEvent::Done { response } => provider = Some(response.provider),
+            _ => {}
+        }
+    }
+    assert_eq!(text, "ok");
+    assert_eq!(provider.as_deref(), Some("local"));
+
+    let err = client
+        .chat_stream(Some("missing"), ChatRequest::new(vec![Message::user("x")]))
+        .await;
+    assert!(err.is_err());
+}
+
+/// Multimodal content must survive the streaming request path too.
+#[tokio::test]
+async fn openai_compatible_stream_sends_multimodal_content() {
+    let sse_body = [
+        sse(
+            "message",
+            &json!({"model":"m","choices":[{"index":0,"delta":{"content":"seen"},"finish_reason":"stop"}]})
+            .to_string(),
+        ),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+    let (base_url, handle) = spawn_raw_server(200, "text/event-stream", sse_body).await;
+    let provider = OpenAiCompatibleProvider::new(
+        OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
+            .with_default_model("m"),
+    )
+    .expect("provider");
+
+    let mut stream = provider
+        .chat_stream(ChatRequest::new(vec![Message::user(Content::Parts(vec![
+            ContentPart::Text {
+                text: "look".into(),
+            },
+            ContentPart::ImageUrl {
+                url: "https://example.test/img.png".into(),
+            },
+        ]))]))
+        .await
+        .expect("stream");
+    while let Some(ev) = stream.next().await {
+        ev.expect("event");
+    }
+
+    let body = handle.await.expect("captured").body_json();
+    assert_eq!(body["messages"][0]["content"][0]["type"], "text");
+    assert_eq!(body["messages"][0]["content"][1]["type"], "image_url");
+    assert_eq!(
+        body["messages"][0]["content"][1]["image_url"]["url"],
+        "https://example.test/img.png"
     );
 }

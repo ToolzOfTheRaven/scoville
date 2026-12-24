@@ -261,6 +261,24 @@ impl OpenAiCompatibleProvider {
         if let Some(tc) = &request.tool_choice {
             body["tool_choice"] = tool_choice_to_openai(tc);
         }
+        if let Some(format) = &request.response_format {
+            body["response_format"] = match format {
+                scoville_domain::chat::ResponseFormat::Text => serde_json::json!({"type": "text"}),
+                scoville_domain::chat::ResponseFormat::JsonObject => {
+                    serde_json::json!({"type": "json_object"})
+                }
+                scoville_domain::chat::ResponseFormat::JsonSchema {
+                    name,
+                    schema,
+                    strict,
+                } => {
+                    serde_json::json!({
+                        "type": "json_schema",
+                        "json_schema": {"name": name, "schema": schema, "strict": strict}
+                    })
+                }
+            };
+        }
         // Reasoning effort: the knob OpenAI-compatible reasoning servers read.
         // A budget-only request has no portable equivalent here, so it is left
         // out rather than mistranslated into an effort level — servers that take
