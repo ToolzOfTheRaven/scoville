@@ -7,15 +7,23 @@ description = "Scoville infrastructure: HTTP/SSE adapters and local-server disco
 
 [features]
 default = []
-native-providers = ["dep:reqwest", "dep:url", "dep:bytes"]
+native-providers = [
+    "dep:reqwest",
+    "dep:url",
+    "dep:bytes",
+    "dep:scoville-domain",
+    "dep:async-trait",
+    "dep:serde",
+    "dep:serde_json",
+]
 streaming = ["native-providers", "scoville-domain/streaming", "reqwest/stream", "dep:futures-core", "dep:futures-util", "dep:async-stream"]
 local = ["native-providers", "dep:tokio"]
 
 [dependencies]
-scoville-domain.workspace = true
-async-trait.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+scoville-domain = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }

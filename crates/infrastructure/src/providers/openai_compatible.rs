@@ -61,7 +61,7 @@ pub struct OpenAiCompatibleConfig {
     ///
     /// On by default. OpenAI-compatible servers send a `usage` chunk on a stream
     /// only when the request opts in, and without it a streamed call reports no
-    /// tokens at all — so [`Client::estimate_cost`](crate::Client::estimate_cost)
+    /// tokens at all — so `Client::estimate_cost` (application/facade layer)
     /// has nothing to price and every streamed call costs `None`. Turn it off for
     /// a server that rejects the field rather than ignoring it.
     #[serde(default = "default_true")]

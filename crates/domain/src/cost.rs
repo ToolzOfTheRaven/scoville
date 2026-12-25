@@ -1,7 +1,7 @@
 //! Cost estimation for chat calls.
 //!
 //! Rates come from one place: a [`ModelPricing`] the harness registered for a
-//! (provider, model) pair with [`crate::Client::register_pricing`]. Local
+//! (provider, model) pair with `Client::register_pricing` (application/facade layer). Local
 //! servers have no per-token price to report, so registration is the normal
 //! path, not a workaround. [`calculate_cost`] turns a [`Usage`] report plus
 //! those rates into a [`UsageCost`] breakdown.
@@ -240,7 +240,7 @@ impl fmt::Display for CostGap {
 
 /// Running spend across several calls.
 ///
-/// [`Client::estimate_cost`](crate::Client::estimate_cost) prices one call. A
+/// `Client::estimate_cost` (application/facade layer) prices one call. A
 /// harness that wants "what did this session cost" also has to know how many
 /// calls it could *not* price: a total that quietly skips half the session is
 /// worse than no total, so the unpriced count lives beside the sum.

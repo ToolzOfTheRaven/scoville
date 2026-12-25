@@ -2,7 +2,7 @@
 //!
 //! Enabled by the `local` feature. Every profile produces a standard
 //! [`OpenAiCompatibleProvider`], so local backends work seamlessly with the
-//! unified [`crate::Client`] chat/streaming API.
+//! unified client chat/streaming API.
 
 use super::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 use crate::redact::redacted_debug;

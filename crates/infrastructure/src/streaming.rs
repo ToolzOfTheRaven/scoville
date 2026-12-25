@@ -168,7 +168,7 @@ pub struct StreamAccumulator {
     text: String,
     reasoning: String,
     tool_calls: BTreeMap<usize, ToolCall>,
-    /// Model reported by the stream; [`finish`] falls back to `"unknown"`.
+    /// Model reported by the stream; `finish()` falls back to `"unknown"`.
     pub model: Option<String>,
     pub finish_reason: Option<FinishReason>,
     /// Last raw payload seen, preserved on the response like a non-stream call.
