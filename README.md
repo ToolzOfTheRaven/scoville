@@ -60,10 +60,10 @@ cargo add scoville
 
 ```toml
 [dependencies]
-scoville = { version = "0.1.9", features = ["full"] }
+scoville = { version = "0.2.0", features = ["full"] }
 ```
 
-> `scoville = "0.1"` resolves to the latest compatible `0.1.x` release.
+> `scoville = "0.2"` resolves to the latest compatible `0.2.x` release.
 
 ## Quick start
 
