@@ -60,7 +60,7 @@ cargo add scoville
 
 ```toml
 [dependencies]
-scoville = { version = "0.2.1", features = ["full"] }
+scoville = { version = "0.2.2", features = ["full"] }
 ```
 
 > `scoville = "0.2"` resolves to the latest compatible `0.2.x` release.
@@ -139,11 +139,13 @@ The `streaming` module also exports `SseDecoder`, `SseEvent`, and `sse_events` f
 Scoville does not guess model context windows (especially for local servers, the real window depends on your server configuration). Instead, it gives you honest building blocks:
 
 - `Usage` reports token buckets (`prompt_tokens`, cache read/write, completion, total).
+- Usage parsing honors the common wire spellings, not just OpenAI's: `input_tokens`/`output_tokens` (Anthropic-style), `prompt_eval_count`/`eval_count` (Ollama), `prompt_eval_length` (some vLLM builds), plus top-level `cache_read_input_tokens`/`cache_creation_input_tokens`. A trailing `"usage": null` chunk never clobbers an earlier report.
 - `Usage::input_tokens()` returns the tokens occupying the context window for the call (prompt + cache read/write).
 - `ContextGauge` computes occupancy when **you** provide the known window.
 - `ChatRequest::context_window(...)` lets a harness declare the known window for a request.
 - `OpenAiCompatibleConfig::with_context_window(...)` sets a server-level fallback window, used when a request declares none — for servers that don't publish the window in their `/v1/models` entries. A request-level window always wins.
 - During streaming, `StreamEvent::ContextUsage { usage, context_window }` reports per-call usage and includes the known window when available.
+- Streaming usage is opt-in on the wire: `OpenAiCompatibleConfig` sends `stream_options: { include_usage: true }` by default so streamed calls report tokens. A strict endpoint that 400s on the field gets one transparent retry without it (the stream works; usage goes blind on that stream). `OpenAiCompatibleConfig::without_stream_usage()` skips the injection entirely.
 
 ```rust,no_run
 use futures_util::StreamExt;

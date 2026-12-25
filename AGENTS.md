@@ -312,6 +312,14 @@ configured values — and keeps no session state; `ContextGauge::new(window,
   string-concatenate provider base URLs by hand.
 - **No placeholder tool calls on index gaps.** OpenAI-compatible streams key
   tool calls by index and skip holes.
+- **The `stream_options` retry stays one-shot and usage-blind.** `chat_stream`
+  retries exactly once, without `stream_options`, when a strict endpoint
+  rejects the injected field (`is_stream_options_rejection`: 4xx +
+  field-complaint phrase). The retry emits no `ContextUsage` — never invent
+  usage. `parse_usage` reads the preference chains (`PROMPT_TOKEN_KEYS`,
+  `COMPLETION_TOKEN_KEYS`, `TOTAL_TOKEN_KEYS`, `CACHE_READ_KEYS`,
+  `CACHE_WRITE_KEYS`) so Anthropic/Ollama/vLLM spellings emit typed usage, and
+  a `"usage": null` chunk never clobbers a captured report.
 - **If credential persistence ever returns**, write refreshed credentials
   atomically at 0600 — a crash mid-write must not leave a half-written or
   world-readable file.

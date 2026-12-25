@@ -62,8 +62,12 @@ pub struct OpenAiCompatibleConfig {
     /// On by default. OpenAI-compatible servers send a `usage` chunk on a stream
     /// only when the request opts in, and without it a streamed call reports no
     /// tokens at all — so `Client::estimate_cost` (application/facade layer)
-    /// has nothing to price and every streamed call costs `None`. Turn it off for
-    /// a server that rejects the field rather than ignoring it.
+    /// has nothing to price and every streamed call costs `None`.
+    ///
+    /// A strict endpoint that 400s on the field instead of ignoring it does not
+    /// kill the stream: the provider retries once without `stream_options`, and
+    /// usage goes blind on that stream. [`Self::without_stream_usage`] skips the
+    /// injection entirely when you would rather not spend the first request.
     #[serde(default = "default_true")]
     pub stream_usage: bool,
     /// Context window to report for this provider when a request does not
@@ -163,9 +167,12 @@ impl OpenAiCompatibleConfig {
 
     /// Stop asking streams for token usage.
     ///
-    /// For a server that errors on the unknown `stream_options` field. Cost
-    /// estimation goes blind on streamed calls as a result — the response simply
-    /// carries no tokens to price.
+    /// The explicit opt-out for a server that errors on the unknown
+    /// `stream_options` field. Even with usage left on, such a server gets one
+    /// transparent retry without the field — this builder saves that wasted
+    /// first request and states the intent up front. Cost estimation goes blind
+    /// on streamed calls as a result — the response simply carries no tokens to
+    /// price.
     pub fn without_stream_usage(mut self) -> Self {
         self.stream_usage = false;
         self
@@ -371,7 +378,11 @@ impl OpenAiCompatibleProvider {
                 if let Some(m) = chunk.get("model").and_then(|v| v.as_str()) {
                     acc.model = Some(m.to_owned());
                 }
-                if let Some(u) = chunk.get("usage") {
+                // `"usage": null` is the normal shape of every non-final chunk
+                // once `include_usage` is set, so it must never enter the usage
+                // path: a null would clobber a real report captured earlier and
+                // emit `Metadata { Null }` noise consumers have to filter out.
+                if let Some(u) = chunk.get("usage").filter(|v| !v.is_null()) {
                     usage = parse_usage(Some(u));
                     yield scoville_domain::chat::StreamEvent::Metadata { value: u.clone() };
                     if usage != scoville_domain::chat::Usage::default() {
@@ -573,10 +584,29 @@ impl InferenceProvider for OpenAiCompatibleProvider {
         let context_window = request.context_window.or(self.config.context_window);
         let mut body = self.build_chat_body(&request)?;
         body["stream"] = serde_json::json!(true);
-        if self.config.stream_usage {
-            request_stream_usage(&mut body);
+        if !self.config.stream_usage {
+            return self.stream_response(body, context_window).await;
         }
-        self.stream_response(body, context_window).await
+        request_stream_usage(&mut body);
+        match self.stream_response(body, context_window).await {
+            Ok(stream) => Ok(stream),
+            // A strict endpoint 400s on the injected `stream_options` instead
+            // of ignoring it. Degrade honestly: retry once without the field —
+            // the stream works, usage reports just go blind on it (no
+            // `ContextUsage` events arrive for that stream).
+            Err(err) if is_stream_options_rejection(&err) => {
+                let mut plain = self.build_chat_body(&request)?;
+                plain["stream"] = serde_json::json!(true);
+                // The endpoint rejects the key itself, so the retry drops the
+                // whole object — including any copy the caller supplied via
+                // `extra`.
+                if let Some(obj) = plain.as_object_mut() {
+                    obj.remove("stream_options");
+                }
+                self.stream_response(plain, context_window).await
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -597,6 +627,47 @@ fn request_stream_usage(body: &mut serde_json::Value) {
         opts.entry("include_usage")
             .or_insert_with(|| serde_json::json!(true));
     }
+}
+
+/// Complaints strict body validators make about request fields they do not
+/// know, lowercased. A 4xx carrying any of these is the shape the
+/// without-`stream_options` retry can fix.
+#[cfg(feature = "streaming")]
+const FIELD_REJECTION_PHRASES: &[&str] = &[
+    "stream_options",
+    "unknown field",
+    "unexpected field",
+    "unrecognized field",
+    "unknown parameter",
+    "unexpected parameter",
+    "extra field",
+    "extra inputs",
+    "invalid field",
+];
+
+/// Whether a failed streaming request looks like a strict endpoint rejecting
+/// the `stream_options` key itself: a 4xx whose message names the field or
+/// complains about unknown/unexpected request fields.
+///
+/// Those are exactly the failures a retry without the field can fix. Auth
+/// failures, rate limits, server errors, and complaints about request
+/// *content* surface unchanged — retrying them would only double the latency
+/// of a call that cannot succeed.
+#[cfg(feature = "streaming")]
+fn is_stream_options_rejection(err: &Error) -> bool {
+    let Error::Provider {
+        status, message, ..
+    } = err
+    else {
+        return false;
+    };
+    if !(400..500).contains(status) {
+        return false;
+    }
+    let message = message.to_lowercase();
+    FIELD_REJECTION_PHRASES
+        .iter()
+        .any(|phrase| message.contains(phrase))
 }
 
 fn message_to_openai(msg: &Message) -> serde_json::Value {
@@ -700,39 +771,64 @@ fn parse_finish_reason(s: &str) -> FinishReason {
     }
 }
 
+/// Token-count spellings `parse_usage` honors, in preference order per family.
+///
+/// The OpenAI-compatible ecosystem counts the same quantities under different
+/// names, so the first key present wins: OpenAI-shaped reports parse exactly
+/// as before, while Ollama (`prompt_eval_count` / `eval_count`),
+/// Anthropic-compatible (`input_tokens` / `output_tokens`) and some vLLM
+/// builds (`prompt_eval_length`) also reach the typed `ContextUsage` path
+/// instead of staying silent behind the `!= default` emission gate. Cache
+/// buckets: OpenAI nests them under `prompt_tokens_details.cached_tokens`
+/// (bundled into the prompt count, split out here); Anthropic-style servers
+/// report `cache_read_input_tokens` / `cache_creation_input_tokens` at the
+/// top level, already excluded from `input_tokens`.
+const PROMPT_TOKEN_KEYS: &[&str] = &[
+    "prompt_tokens",
+    "input_tokens",
+    "prompt_eval_count",
+    "prompt_eval_length",
+];
+const COMPLETION_TOKEN_KEYS: &[&str] = &["completion_tokens", "output_tokens", "eval_count"];
+const TOTAL_TOKEN_KEYS: &[&str] = &["total_tokens"];
+const CACHE_READ_KEYS: &[&str] = &["cache_read_input_tokens"];
+const CACHE_WRITE_KEYS: &[&str] = &["cache_creation_input_tokens"];
+
+/// First `u32` count found across `keys`, in order — the preference chain that
+/// lets one parser serve every spelling the ecosystem actually uses.
+fn first_usage_count(u: &serde_json::Value, keys: &[&str]) -> Option<u32> {
+    keys.iter()
+        .find_map(|key| u.get(*key).and_then(|v| v.as_u64()).map(|v| v as u32))
+}
+
 fn parse_usage(u: Option<&serde_json::Value>) -> Usage {
-    u.map(|u| {
-        // OpenAI bundles cached prompt tokens into `prompt_tokens`; Scoville's
-        // Usage keeps buckets separate (non-cached input convention), so split
-        // them here instead of double-counting the cached portion.
-        let prompt = u
-            .get("prompt_tokens")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32);
-        let cached = u
-            .get("prompt_tokens_details")
-            .and_then(|d| d.get("cached_tokens"))
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32)
-            .filter(|c| *c > 0);
-        Usage {
-            prompt_tokens: match (prompt, cached) {
-                (Some(p), Some(c)) => Some(p.saturating_sub(c)),
-                _ => prompt,
-            },
-            completion_tokens: u
-                .get("completion_tokens")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32),
-            total_tokens: u
-                .get("total_tokens")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32),
-            cache_read_tokens: cached,
-            cache_write_tokens: None,
-        }
-    })
-    .unwrap_or_default()
+    // A null report is no report: the streaming loop already filters null
+    // chunks, but the buffered path can hand one over too.
+    let Some(u) = u.filter(|v| !v.is_null()) else {
+        return Usage::default();
+    };
+    // OpenAI bundles cached prompt tokens into `prompt_tokens`; Scoville's
+    // Usage keeps buckets separate (non-cached input convention), so split
+    // them here instead of double-counting the cached portion. Anthropic-style
+    // cache keys sit at the top level and are already excluded from the input
+    // count, so they map straight through without any subtraction.
+    let prompt = first_usage_count(u, PROMPT_TOKEN_KEYS);
+    let cached = u
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32)
+        .filter(|c| *c > 0);
+    Usage {
+        prompt_tokens: match (prompt, cached) {
+            (Some(p), Some(c)) => Some(p.saturating_sub(c)),
+            _ => prompt,
+        },
+        completion_tokens: first_usage_count(u, COMPLETION_TOKEN_KEYS),
+        total_tokens: first_usage_count(u, TOTAL_TOKEN_KEYS),
+        cache_read_tokens: cached.or_else(|| first_usage_count(u, CACHE_READ_KEYS)),
+        cache_write_tokens: first_usage_count(u, CACHE_WRITE_KEYS),
+    }
 }
 
 fn parse_openai_chat_response(provider: &str, raw: serde_json::Value) -> Result<ChatResponse> {
@@ -861,6 +957,70 @@ mod tests {
         })));
         assert_eq!(zero.prompt_tokens, Some(10));
         assert_eq!(zero.cache_read_tokens, None);
+    }
+
+    /// Bug 2 regression: Ollama's `/api/chat` counts tokens as
+    /// `prompt_eval_count` / `eval_count`. The typed path must recognize them,
+    /// or `ContextUsage` stays silent and consumers fall back to uncalibrated
+    /// estimates for compaction decisions.
+    #[test]
+    fn parse_usage_reads_ollama_eval_counts() {
+        let usage = parse_usage(Some(&json!({
+            "prompt_eval_count": 120,
+            "eval_count": 30,
+        })));
+        assert_eq!(usage.prompt_tokens, Some(120));
+        assert_eq!(usage.completion_tokens, Some(30));
+        assert_eq!(usage.total_tokens, None);
+    }
+
+    /// Anthropic-compatible servers spell the buckets `input_tokens` /
+    /// `output_tokens` and report cache separately, already excluded from the
+    /// input count — so no subtraction, and the cache buckets map through.
+    #[test]
+    fn parse_usage_reads_anthropic_shaped_counts() {
+        let usage = parse_usage(Some(&json!({
+            "input_tokens": 50,
+            "output_tokens": 12,
+            "cache_read_input_tokens": 800,
+            "cache_creation_input_tokens": 40,
+        })));
+        assert_eq!(usage.prompt_tokens, Some(50));
+        assert_eq!(usage.completion_tokens, Some(12));
+        assert_eq!(usage.cache_read_tokens, Some(800));
+        assert_eq!(usage.cache_write_tokens, Some(40));
+    }
+
+    /// Some vLLM builds report `prompt_eval_length` instead of the OpenAI key.
+    #[test]
+    fn parse_usage_reads_vllm_eval_length() {
+        let usage = parse_usage(Some(&json!({
+            "prompt_eval_length": 64,
+            "completion_tokens": 8,
+        })));
+        assert_eq!(usage.prompt_tokens, Some(64));
+        assert_eq!(usage.completion_tokens, Some(8));
+    }
+
+    /// Preference order: when a server sends several spellings at once, the
+    /// OpenAI one wins, so existing consumers see no change.
+    #[test]
+    fn parse_usage_prefers_openai_spellings() {
+        let usage = parse_usage(Some(&json!({
+            "prompt_tokens": 10,
+            "input_tokens": 999,
+            "prompt_eval_count": 888,
+            "prompt_eval_length": 777,
+        })));
+        assert_eq!(usage.prompt_tokens, Some(10));
+    }
+
+    /// A null usage value is no report — the buffered path must degrade to the
+    /// default instead of trusting a null-shaped object.
+    #[test]
+    fn parse_usage_treats_null_as_no_report() {
+        assert_eq!(parse_usage(None), Usage::default());
+        assert_eq!(parse_usage(Some(&json!(null))), Usage::default());
     }
 
     /// The regression this fixes: `Content::Parts` used to be flattened with
@@ -1048,5 +1208,42 @@ mod tests {
             body["stream_options"],
             json!({"include_usage": false, "x": 1})
         );
+    }
+
+    /// A 4xx whose message complains about request fields is the shape the
+    /// without-`stream_options` retry can fix — including the phrasings strict
+    /// validators actually use (OpenAI's "unrecognized request argument",
+    /// pydantic's "extra inputs are not permitted").
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn field_complaints_are_recognized_as_rejections() {
+        let rejected =
+            |message: &str| is_stream_options_rejection(&Error::provider("local", 400, message));
+        assert!(rejected(
+            "Unrecognized request argument supplied: stream_options"
+        ));
+        assert!(rejected("unknown field 'stream_options'"));
+        assert!(rejected("Extra inputs are not permitted"));
+        assert!(rejected("Unknown parameter supplied in request body"));
+    }
+
+    /// Everything else surfaces as-is: auth failures, rate limits, server
+    /// errors, and 4xx messages about request *content* must not trigger a
+    /// retry that cannot help.
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn non_field_failures_are_not_retried() {
+        let kept = |status: u16, message: &str| {
+            !is_stream_options_rejection(&Error::provider("local", status, message))
+        };
+        assert!(kept(401, "invalid api key"));
+        assert!(kept(404, "model not found"));
+        assert!(kept(422, "messages must not be empty"));
+        assert!(kept(429, "rate limit exceeded"));
+        assert!(kept(500, "internal server error"));
+        // Non-provider errors carry no status to judge.
+        assert!(!is_stream_options_rejection(&Error::Unsupported(
+            "x".into()
+        )));
     }
 }

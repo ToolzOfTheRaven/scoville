@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{spawn_raw_server, sse};
+use common::{spawn_raw_server, spawn_sequence_server, sse};
 use futures_util::StreamExt;
 use scoville::{
     Client, InferenceProvider, StreamEvent,
@@ -805,4 +805,230 @@ async fn request_window_wins_over_configured_window() {
     let (_, context_window) = saw.expect("context usage event");
     assert_eq!(context_window, Some(4096)); // request beats config
     handle.await.unwrap();
+}
+
+/// Bug 1 regression: `"usage": null` is the normal shape of every non-final
+/// chunk once `include_usage` is set. A trailing null must not clobber the
+/// real report captured mid-stream, and must not emit `Metadata { Null }`
+/// noise that consumers have to filter out.
+#[tokio::test]
+async fn null_usage_chunk_does_not_clobber_a_real_report() {
+    let sse_body = [
+        sse(
+            "message",
+            &json!({"choices": [{"index": 0, "delta": {"content": "hi"}}]}).to_string(),
+        ),
+        sse(
+            "message",
+            &json!({
+                "choices": [],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105}
+            })
+            .to_string(),
+        ),
+        sse(
+            "message",
+            &json!({"choices": [{"index": 0, "delta": ""}], "usage": null}).to_string(),
+        ),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+    let (base_url, handle) = spawn_raw_server(200, "text/event-stream", sse_body).await;
+
+    let provider = OpenAiCompatibleProvider::new(
+        OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
+            .with_default_model("stream-model"),
+    )
+    .expect("provider");
+
+    let mut stream = provider
+        .chat_stream(ChatRequest::new(vec![Message::user("hi")]))
+        .await
+        .expect("stream");
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("event"));
+    }
+
+    // The null chunk must not surface as raw metadata at all.
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Metadata { value } if value.is_null())),
+        "null usage must not emit Metadata noise"
+    );
+
+    let done = events.last().expect("done event");
+    match done {
+        StreamEvent::Done { response } => {
+            // The real mid-stream report survives into the finished response.
+            assert_eq!(response.usage.prompt_tokens, Some(100));
+            assert_eq!(response.usage.completion_tokens, Some(5));
+            assert_eq!(response.usage.total_tokens, Some(105));
+        }
+        other => panic!("expected Done, got {other:?}"),
+    }
+    handle.await.unwrap();
+}
+
+/// Bug 2 regression, end to end: an Ollama-shaped usage chunk (`prompt_eval_count`
+/// / `eval_count`) must produce a typed `ContextUsage` event, not just raw
+/// `Metadata` — the emission gate `usage != default` stayed dark for every
+/// non-OpenAI spelling before the preference chain landed.
+#[tokio::test]
+async fn non_openai_usage_spelling_emits_context_usage() {
+    let sse_body = [
+        sse(
+            "message",
+            &json!({"choices": [{"index": 0, "delta": {"content": "hi"}}]}).to_string(),
+        ),
+        sse(
+            "message",
+            &json!({
+                "choices": [],
+                "usage": {"prompt_eval_count": 100, "eval_count": 5}
+            })
+            .to_string(),
+        ),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+    let (base_url, handle) = spawn_raw_server(200, "text/event-stream", sse_body).await;
+
+    let provider = OpenAiCompatibleProvider::new(
+        OpenAiCompatibleConfig::new("ollama", "Ollama", format!("{base_url}/v1"))
+            .with_default_model("stream-model"),
+    )
+    .expect("provider");
+
+    let mut stream = provider
+        .chat_stream(ChatRequest::new(vec![Message::user("hi")]))
+        .await
+        .expect("stream");
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("event"));
+    }
+
+    let context_usage = events.iter().find_map(|e| match e {
+        StreamEvent::ContextUsage { usage, .. } => Some(usage.clone()),
+        _ => None,
+    });
+    let usage = context_usage.expect("ContextUsage must fire for Ollama spellings");
+    assert_eq!(usage.input_tokens(), 100);
+    assert_eq!(usage.completion_tokens, Some(5));
+
+    let done = events.last().expect("done event");
+    match done {
+        StreamEvent::Done { response } => {
+            assert_eq!(response.usage.prompt_tokens, Some(100));
+            assert_eq!(response.usage.completion_tokens, Some(5));
+        }
+        other => panic!("expected Done, got {other:?}"),
+    }
+    handle.await.unwrap();
+}
+
+/// Bug 3 regression, end to end: a strict endpoint 400s on the injected
+/// `stream_options` instead of ignoring it. The provider must retry once
+/// without the field instead of failing the stream — and the retry degrades
+/// honestly: no `ContextUsage` events, because the server never got the
+/// opt-in on the request that worked.
+#[tokio::test]
+async fn strict_endpoint_retries_once_without_stream_options() {
+    let rejection = json!({
+        "error": {"message": "Unrecognized request argument supplied: stream_options"}
+    })
+    .to_string();
+    let stream_body = [
+        sse(
+            "message",
+            &json!({"choices": [{"index": 0, "delta": {"content": "hi"}}]}).to_string(),
+        ),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+    let (base_url, handle) = spawn_sequence_server(vec![
+        (400, "application/json".to_string(), rejection),
+        (200, "text/event-stream".to_string(), stream_body),
+    ])
+    .await;
+
+    let provider = OpenAiCompatibleProvider::new(
+        OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
+            .with_default_model("stream-model"),
+    )
+    .expect("provider");
+
+    let mut stream = provider
+        .chat_stream(ChatRequest::new(vec![Message::user("hi")]))
+        .await
+        .expect("the strict-endpoint retry must save the stream");
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("event"));
+    }
+
+    let texts: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::TextDelta { delta } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec!["hi"]);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::ContextUsage { .. })),
+        "the retried stream is usage-blind, not fake-a-report"
+    );
+
+    let requests = handle.await.unwrap();
+    assert_eq!(requests.len(), 2, "exactly one retry");
+    assert_eq!(
+        requests[0].body_json()["stream_options"],
+        json!({"include_usage": true}),
+        "first attempt carries the usage opt-in"
+    );
+    assert!(
+        requests[1].body_json().get("stream_options").is_none(),
+        "retry must drop the field the endpoint rejected"
+    );
+}
+
+/// The retry is bounded to body-validation rejections: an auth failure must
+/// surface as-is instead of burning a second request on a call that cannot
+/// succeed. One canned response, so a regression that retried unconditionally
+/// would hang here on an accept that never comes.
+#[tokio::test]
+async fn auth_failure_surfaces_without_retry() {
+    let (base_url, handle) = spawn_sequence_server(vec![(
+        401,
+        "application/json".to_string(),
+        json!({"error": {"message": "invalid api key"}}).to_string(),
+    )])
+    .await;
+
+    let provider = OpenAiCompatibleProvider::new(
+        OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
+            .with_default_model("stream-model"),
+    )
+    .expect("provider");
+
+    let err = provider
+        .chat_stream(ChatRequest::new(vec![Message::user("hi")]))
+        .await
+        .err()
+        .expect("auth failure must surface");
+    match err {
+        scoville::Error::Provider {
+            status, message, ..
+        } => {
+            assert_eq!(status, 401);
+            assert!(message.contains("invalid api key"));
+        }
+        other => panic!("expected a provider error, got {other:?}"),
+    }
+    assert_eq!(handle.await.unwrap().len(), 1, "no second request");
 }
