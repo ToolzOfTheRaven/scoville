@@ -77,6 +77,7 @@ crates/
 cargo fmt                      # MUST pass; CI-clean today
 cargo fmt --check
 cargo clippy --all-features --all-targets   # 0 warnings today — keep it that way
+cargo doc --no-deps --all-features          # 0 rustdoc warnings (broken intra-doc links)
 cargo test                     # default features
 cargo test --all-features      # everything, including the README doctests
 cargo run --example basic
@@ -162,12 +163,24 @@ implementation returning `Error::Unsupported(...)`. Never invent a capability a
 provider does not have. A provider that cannot enumerate models returns an empty
 `Vec`, not an error.
 
-`Client` (application layer, re-exported by the facade) holds two parallel maps
-keyed by provider id: `providers: BTreeMap<String, Arc<dyn InferenceProvider>>`
-and `auth: BTreeMap<String, Arc<dyn AuthProvider>>`. Register with
-`register_provider` (inference only) or `register_auth_provider` (both).
+`Client` (application layer, re-exported by the facade) holds parallel maps
+keyed by provider id: `providers: BTreeMap<String, Arc<dyn InferenceProvider>>`,
+`auth: BTreeMap<String, Arc<dyn AuthProvider>>`, and
+`pricing: BTreeMap<String, BTreeMap<String, ModelPricing>>`, plus an optional
+`default_provider`. Register with `register_provider` (inference only) or
+`register_auth_provider` (both), and register rates with `register_pricing`.
 The **first registered provider becomes the default**; `set_default_provider`
 overrides it and errors with `ProviderNotFound` on an unknown id.
+
+**Context-window accounting (harness-driven).** `Usage::input_tokens()` is
+`prompt + cache_read + cache_write` — the tokens occupying the context window
+for one call. `ChatRequest::context_window(tokens)` lets a harness declare the
+configured window; it is metadata only and is never sent to providers. When
+streaming, `StreamEvent::ContextUsage { usage, context_window }` reports that
+usage (with `context_window: None` if undeclared) alongside the existing raw
+`StreamEvent::Metadata`. Scoville never guesses window sizes and keeps no
+session state; `ContextGauge::new(window, &usage)` and conversation trimming
+belong to the harness.
 
 ---
 
@@ -283,12 +296,16 @@ overrides it and errors with `ProviderNotFound` on an unknown id.
   `error::error_from_response`, which reads the body under
   `MAX_ERROR_BODY_BYTES` (64 KiB) using `Response::chunk`.
 - **`Error::Http` carries a stable `String`, not a `reqwest::Error`** — the
-  variant reads the same across every transport; `From<reqwest::Error>` is kept.
-- **Feature-gated code stays feature-gated.** Tests behind `streaming` or
-  `local` are invisible to a default `cargo test` — run
-  `cargo test --all-features` before believing a change is verified. Helpers
-  reachable only from feature-gated callers (e.g. `ModelInfo::from_list_entry`)
-  stay `cfg`-gated, or they warn under `--no-default-features` combinations.
+  variant reads the same across every transport; domain has no reqwest
+  dependency, so infrastructure maps reqwest errors through
+  `providers::http::map_reqwest`.
+- **Feature-gated code and dependencies stay feature-gated.** Tests behind
+  `streaming` or `local` are invisible to a default `cargo test` — run
+  `cargo test --all-features` before believing a change is verified. Deps used
+  only by gated modules (e.g. `scoville-domain`, `serde`, `serde_json`,
+  `async-trait` in `crates/infrastructure`) must be optional and enabled via
+  `dep:` in the feature that compiles those modules, or cargo's
+  `unused_dependencies` lint warns under `--no-default-features` combinations.
 - **URL joining owns the `/v1` dedup** in `providers::http`; never
   string-concatenate provider base URLs by hand.
 - **No placeholder tool calls on index gaps.** OpenAI-compatible streams key
@@ -337,7 +354,7 @@ overrides it and errors with `ProviderNotFound` on an unknown id.
 | Public API change | `crates/api/src/lib.rs` re-exports + README + doctest (README blocks are compiled — see §3) |
 | Client/registry behavior | `crates/application/src/client.rs` (logic) and `crates/api/src/client_facade.rs` (facade) |
 | Prices / cost estimation | `crates/domain/src/cost.rs` (math), `crates/application/src/client.rs::register_pricing` / `resolve_pricing` |
-| Context limits / window gauge | `crates/domain/src/chat.rs` (`ModelLimits`, `ContextGauge::new`) — the harness supplies the window it configured |
+| Context limits / window gauge / usage events | `crates/domain/src/chat.rs` (`ModelLimits`, `ContextGauge::new`, `Usage::input_tokens`, `ChatRequest::context_window`, `StreamEvent::ContextUsage`), then `openai_compatible.rs::stream_response` — the harness supplies the window it configured |
 | Wire-format bug | the `build_*_body` / `parse_*_response` fns + `crates/infrastructure/src/providers/http.rs`, then `tests/common/mod.rs` |
 | Feature-flag breakage | workspace `Cargo.toml`, `crates/api/Cargo.toml`, and the matrix in §3 |
 | Cutting a release | §10 below |
@@ -348,10 +365,11 @@ overrides it and errors with `ProviderNotFound` on an unknown id.
 
 Run these in order. Skipping step 3 is how a release ships broken.
 
-1. **Bump `version`** in the workspace `Cargo.toml` (`[workspace.package]`).
-   Plain `X.Y.Z` — no pre-release suffixes. For `0.x`, `scoville = "0.1"` matches
-   any `0.1.x`, so README snippets may pin the minor; name the exact patch only
-   when demoing a fix that landed in it.
+1. **Bump `version`** in the workspace `Cargo.toml` (`[workspace.package]`)
+   and the workspace dependency entries, then update `Cargo.lock` and the
+   README install snippet. Plain `X.Y.Z` — no pre-release suffixes. For `0.x`,
+   `scoville = "0.2"` matches any `0.2.x`, so README snippets may pin the minor;
+   name the exact patch only when demoing a fix that landed in it.
 2. **Write the release notes** — `CHANGELOG.md` is a local-only drafting
    artifact (gitignored). Move entries into a dated section, then carry that
    section into the GitHub release notes — that is the history users see.
