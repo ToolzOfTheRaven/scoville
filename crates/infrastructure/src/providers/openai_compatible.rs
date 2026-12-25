@@ -299,6 +299,7 @@ impl OpenAiCompatibleProvider {
     async fn stream_response(
         &self,
         body: serde_json::Value,
+        context_window: Option<u32>,
     ) -> Result<crate::streaming::EventStream> {
         let url = self.endpoint("/v1/chat/completions")?;
         let headers = self.headers()?;
@@ -320,6 +321,7 @@ impl OpenAiCompatibleProvider {
             let mut acc = crate::streaming::StreamAccumulator::default();
             acc.model = fallback_model;
             let mut usage = Usage::default();
+            let mut emitted_context_usage = false;
 
             while let Some(event) = events.next().await {
                 let event = event?;
@@ -349,6 +351,13 @@ impl OpenAiCompatibleProvider {
                 if let Some(u) = chunk.get("usage") {
                     usage = parse_usage(Some(u));
                     yield scoville_domain::chat::StreamEvent::Metadata { value: u.clone() };
+                    if usage != scoville_domain::chat::Usage::default() {
+                        emitted_context_usage = true;
+                        yield scoville_domain::chat::StreamEvent::ContextUsage {
+                            usage: usage.clone(),
+                            context_window,
+                        };
+                    }
                 }
                 if let Some(choice) = chunk
                     .get("choices")
@@ -403,9 +412,14 @@ impl OpenAiCompatibleProvider {
                 }
             }
 
-            yield scoville_domain::chat::StreamEvent::Done {
-                response: acc.finish(&provider, usage),
-            };
+            let response = acc.finish(&provider, usage);
+            if !emitted_context_usage && response.usage != scoville_domain::chat::Usage::default() {
+                yield scoville_domain::chat::StreamEvent::ContextUsage {
+                    usage: response.usage.clone(),
+                    context_window,
+                };
+            }
+            yield scoville_domain::chat::StreamEvent::Done { response };
         }))
     }
 }
@@ -531,12 +545,13 @@ impl InferenceProvider for OpenAiCompatibleProvider {
 
     #[cfg(feature = "streaming")]
     async fn chat_stream(&self, request: ChatRequest) -> Result<crate::streaming::EventStream> {
+        let context_window = request.context_window;
         let mut body = self.build_chat_body(&request)?;
         body["stream"] = serde_json::json!(true);
         if self.config.stream_usage {
             request_stream_usage(&mut body);
         }
-        self.stream_response(body).await
+        self.stream_response(body, context_window).await
     }
 }
 

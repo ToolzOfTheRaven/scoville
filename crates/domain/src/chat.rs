@@ -299,6 +299,14 @@ pub struct ChatRequest {
     /// default, which for most models means no thinking at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<Reasoning>,
+    /// Total context window for this model in tokens, when the harness knows it.
+    ///
+    /// Scoville does not discover or guess window sizes; the harness supplies the
+    /// configured value. When set, streaming emits [`StreamEvent::ContextUsage`]
+    /// with this window so callers can gauge remaining context. It is not sent to
+    /// the inference provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
     /// Provider-specific passthrough options.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -318,6 +326,7 @@ impl ChatRequest {
             tool_choice: None,
             response_format: None,
             reasoning: None,
+            context_window: None,
             extra: BTreeMap::new(),
         }
     }
@@ -350,6 +359,15 @@ impl ChatRequest {
     /// Ask the model to think before answering.
     pub fn reasoning(mut self, reasoning: Reasoning) -> Self {
         self.reasoning = Some(reasoning);
+        self
+    }
+
+    /// Declare the model's total context window (tokens) for context-usage events.
+    ///
+    /// This is harness-supplied metadata; scoville does not discover or guess the
+    /// window, and it is never sent to the inference provider.
+    pub fn context_window(mut self, tokens: u32) -> Self {
+        self.context_window = Some(tokens);
         self
     }
 }
@@ -796,6 +814,19 @@ pub enum StreamEvent {
     },
     /// Provider reported usage/metadata during stream.
     Metadata { value: serde_json::Value },
+    /// Token usage / context-window consumption for this call.
+    ///
+    /// Emitted when the provider reports usage (streaming usage chunk and/or
+    /// final accounting). `usage.input_tokens()` is the tokens currently
+    /// occupying the context window (cache hits included). `context_window` is
+    /// the model's total window when known by the caller; it is `None` when the
+    /// window was not supplied, because scoville does not guess it.
+    ContextUsage {
+        usage: Usage,
+        /// Total context window in tokens, when known.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        context_window: Option<u32>,
+    },
     /// Final response.
     Done { response: ChatResponse },
     /// Error emitted by the provider/stream adapter.

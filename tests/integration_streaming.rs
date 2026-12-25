@@ -609,3 +609,104 @@ async fn openai_compatible_stream_sends_multimodal_content() {
         "https://example.test/img.png"
     );
 }
+
+#[tokio::test]
+async fn emits_context_usage_event_when_window_is_known() {
+    let sse_body = [
+        "data: {\"id\":\"chatcmpl-ctx\",\"model\":\"llama3\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"chatcmpl-ctx\",\"model\":\"llama3\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":3,\"total_tokens\":123}}\n\n",
+        "data: [DONE]\n\n",
+    ]
+    .concat();
+    let (base_url, handle) = spawn_raw_server(200, "text/event-stream", sse_body).await;
+
+    let provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(
+        "local",
+        "Local",
+        format!("{base_url}/v1"),
+    ))
+    .unwrap();
+    let mut client = Client::new();
+    client.register_provider(provider);
+
+    let mut stream = client
+        .chat_stream(
+            Some("local"),
+            ChatRequest::new(vec![Message::user("hello")])
+                .model("llama3")
+                .context_window(4096),
+        )
+        .await
+        .unwrap();
+
+    let mut saw = None;
+    let mut done_usage = None;
+    while let Some(event) = stream.next().await {
+        match event.unwrap() {
+            StreamEvent::ContextUsage {
+                usage,
+                context_window,
+            } => saw = Some((usage, context_window)),
+            StreamEvent::Done { response } => {
+                done_usage = Some(response.usage.input_tokens());
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let (usage, context_window) = saw.expect("context usage event");
+    assert_eq!(usage.prompt_tokens, Some(120));
+    assert_eq!(usage.input_tokens(), 120);
+    assert_eq!(context_window, Some(4096));
+    let gauge = scoville::ContextGauge::new(context_window.unwrap(), &usage).unwrap();
+    assert_eq!(gauge.remaining(), 3976);
+    assert_eq!(gauge.used(), 120);
+    assert_eq!(done_usage, Some(120));
+
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn context_usage_event_reports_unknown_window_honestly() {
+    let sse_body = [
+        "data: {\"id\":\"chatcmpl-ctx2\",\"model\":\"llama3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\n",
+        "data: [DONE]\n\n",
+    ]
+    .concat();
+    let (base_url, handle) = spawn_raw_server(200, "text/event-stream", sse_body).await;
+
+    let provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(
+        "local",
+        "Local",
+        format!("{base_url}/v1"),
+    ))
+    .unwrap();
+    let mut client = Client::new();
+    client.register_provider(provider);
+
+    let mut stream = client
+        .chat_stream(
+            Some("local"),
+            ChatRequest::new(vec![Message::user("hello")]).model("llama3"),
+        )
+        .await
+        .unwrap();
+
+    let mut saw = None;
+    while let Some(event) = stream.next().await {
+        if let StreamEvent::ContextUsage {
+            usage,
+            context_window,
+        } = event.unwrap()
+        {
+            saw = Some((usage.input_tokens(), context_window));
+            break;
+        }
+    }
+
+    let (used, context_window) = saw.expect("context usage event");
+    assert_eq!(used, 10);
+    assert_eq!(context_window, None); // harness did not supply window => no guess
+    handle.await.unwrap();
+}
