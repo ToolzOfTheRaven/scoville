@@ -60,7 +60,7 @@ cargo add scoville
 
 ```toml
 [dependencies]
-scoville = { version = "0.2.0", features = ["full"] }
+scoville = { version = "0.2.1", features = ["full"] }
 ```
 
 > `scoville = "0.2"` resolves to the latest compatible `0.2.x` release.
@@ -142,7 +142,8 @@ Scoville does not guess model context windows (especially for local servers, the
 - `Usage::input_tokens()` returns the tokens occupying the context window for the call (prompt + cache read/write).
 - `ContextGauge` computes occupancy when **you** provide the known window.
 - `ChatRequest::context_window(...)` lets a harness declare the known window for a request.
-- During streaming, `StreamEvent::ContextUsage { usage, context_window }` reports per-call usage and includes the declared window when known.
+- `OpenAiCompatibleConfig::with_context_window(...)` sets a server-level fallback window, used when a request declares none — for servers that don't publish the window in their `/v1/models` entries. A request-level window always wins.
+- During streaming, `StreamEvent::ContextUsage { usage, context_window }` reports per-call usage and includes the known window when available.
 
 ```rust,no_run
 use futures_util::StreamExt;

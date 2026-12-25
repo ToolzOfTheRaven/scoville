@@ -177,10 +177,12 @@ overrides it and errors with `ProviderNotFound` on an unknown id.
 for one call. `ChatRequest::context_window(tokens)` lets a harness declare the
 configured window; it is metadata only and is never sent to providers. When
 streaming, `StreamEvent::ContextUsage { usage, context_window }` reports that
-usage (with `context_window: None` if undeclared) alongside the existing raw
-`StreamEvent::Metadata`. Scoville never guesses window sizes and keeps no
-session state; `ContextGauge::new(window, &usage)` and conversation trimming
-belong to the harness.
+usage alongside the existing raw `StreamEvent::Metadata`; its `context_window`
+is the request's declared window, falling back to the provider's configured
+window (`OpenAiCompatibleConfig::context_window`), and is `None` only when
+neither is set. Scoville never guesses window sizes — it reads advertised or
+configured values — and keeps no session state; `ContextGauge::new(window,
+&usage)` and conversation trimming belong to the harness.
 
 ---
 
@@ -354,7 +356,7 @@ belong to the harness.
 | Public API change | `crates/api/src/lib.rs` re-exports + README + doctest (README blocks are compiled — see §3) |
 | Client/registry behavior | `crates/application/src/client.rs` (logic) and `crates/api/src/client_facade.rs` (facade) |
 | Prices / cost estimation | `crates/domain/src/cost.rs` (math), `crates/application/src/client.rs::register_pricing` / `resolve_pricing` |
-| Context limits / window gauge / usage events | `crates/domain/src/chat.rs` (`ModelLimits`, `ContextGauge::new`, `Usage::input_tokens`, `ChatRequest::context_window`, `StreamEvent::ContextUsage`), then `openai_compatible.rs::stream_response` — the harness supplies the window it configured |
+| Context limits / window gauge / usage events | `crates/domain/src/chat.rs` (`ModelLimits`, `ContextGauge::new`, `Usage::input_tokens`, `ChatRequest::context_window`, `StreamEvent::ContextUsage`, `ModelInfo::from_list_entry` + `CONTEXT_WINDOW_PATHS`), then `openai_compatible.rs::stream_response` — the request window wins; `OpenAiCompatibleConfig::context_window` is the provider-level fallback |
 | Wire-format bug | the `build_*_body` / `parse_*_response` fns + `crates/infrastructure/src/providers/http.rs`, then `tests/common/mod.rs` |
 | Feature-flag breakage | workspace `Cargo.toml`, `crates/api/Cargo.toml`, and the matrix in §3 |
 | Cutting a release | §10 below |

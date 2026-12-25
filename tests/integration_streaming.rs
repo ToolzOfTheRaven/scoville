@@ -710,3 +710,99 @@ async fn context_usage_event_reports_unknown_window_honestly() {
     assert_eq!(context_window, None); // harness did not supply window => no guess
     handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn configured_window_falls_back_when_request_declares_none() {
+    // Item 10's case: with `skip_model_listing`, `list_models` yields a
+    // fallback whose window is None — the configured window must still
+    // reach the stream instead.
+    let sse_body = [
+        "data: {\"id\":\"chatcmpl-cfg\",\"model\":\"llama3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6}}\n\n",
+        "data: [DONE]\n\n",
+    ]
+    .concat();
+    let (base_url, handle) = spawn_raw_server(200, "text/event-stream", sse_body).await;
+
+    let mut config = OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
+        .with_default_model("llama3")
+        .with_context_window(8192);
+    config.skip_model_listing = true;
+    let provider = OpenAiCompatibleProvider::new(config).unwrap();
+
+    // Listing is skipped, so the fallback model carries no window at all.
+    let models = provider.list_models().await.unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].context_window, None);
+
+    let mut client = Client::new();
+    client.register_provider(provider);
+
+    let mut stream = client
+        .chat_stream(
+            Some("local"),
+            ChatRequest::new(vec![Message::user("hello")]).model("llama3"),
+        )
+        .await
+        .unwrap();
+
+    let mut saw = None;
+    while let Some(event) = stream.next().await {
+        if let StreamEvent::ContextUsage {
+            usage,
+            context_window,
+        } = event.unwrap()
+        {
+            saw = Some((usage.input_tokens(), context_window));
+            break;
+        }
+    }
+
+    let (used, context_window) = saw.expect("context usage event");
+    assert_eq!(used, 5);
+    assert_eq!(context_window, Some(8192)); // config fallback, not a guess
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn request_window_wins_over_configured_window() {
+    let sse_body = [
+        "data: {\"id\":\"chatcmpl-win\",\"model\":\"llama3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":1,\"total_tokens\":8}}\n\n",
+        "data: [DONE]\n\n",
+    ]
+    .concat();
+    let (base_url, handle) = spawn_raw_server(200, "text/event-stream", sse_body).await;
+
+    let provider = OpenAiCompatibleProvider::new(
+        OpenAiCompatibleConfig::new("local", "Local", format!("{base_url}/v1"))
+            .with_context_window(8192),
+    )
+    .unwrap();
+    let mut client = Client::new();
+    client.register_provider(provider);
+
+    let mut stream = client
+        .chat_stream(
+            Some("local"),
+            ChatRequest::new(vec![Message::user("hello")])
+                .model("llama3")
+                .context_window(4096),
+        )
+        .await
+        .unwrap();
+
+    let mut saw = None;
+    while let Some(event) = stream.next().await {
+        if let StreamEvent::ContextUsage {
+            usage,
+            context_window,
+        } = event.unwrap()
+        {
+            saw = Some((usage.input_tokens(), context_window));
+            break;
+        }
+    }
+
+    let (_, context_window) = saw.expect("context usage event");
+    assert_eq!(context_window, Some(4096)); // request beats config
+    handle.await.unwrap();
+}

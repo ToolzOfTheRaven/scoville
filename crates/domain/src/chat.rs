@@ -557,6 +557,92 @@ mod tests {
         let json = serde_json::to_string(&info).expect("serialize");
         assert!(!json.contains("max_output_tokens"), "{json}");
     }
+
+    /// Preference order: the first name published wins, not the last.
+    #[test]
+    fn the_first_advertised_window_wins() {
+        let entry = serde_json::json!({ "id": "m", "max_model_len": 8192 });
+        let info = ModelInfo::from_list_entry(entry).expect("entry");
+        assert_eq!(info.context_window, Some(8192));
+    }
+
+    /// A window published only under the nested `meta.n_ctx` is still found.
+    #[test]
+    fn the_nested_meta_window_is_found() {
+        let entry = serde_json::json!({ "id": "m", "meta": { "n_ctx": 4096 } });
+        let info = ModelInfo::from_list_entry(entry).expect("entry");
+        assert_eq!(info.context_window, Some(4096));
+    }
+
+    /// Zero means unknown or unbounded, not "a window of width zero": it is
+    /// rejected, and a later positive path still wins.
+    #[test]
+    fn a_zero_window_is_rejected_as_unknown() {
+        let entry = serde_json::json!({ "id": "m", "max_model_len": 0, "context_length": 2048 });
+        let info = ModelInfo::from_list_entry(entry).expect("entry");
+        assert_eq!(info.context_window, Some(2048));
+
+        let only_zero = serde_json::json!({ "id": "m", "max_model_len": 0 });
+        let info = ModelInfo::from_list_entry(only_zero).expect("entry");
+        assert_eq!(info.context_window, None);
+    }
+
+    /// Vision comes from `architecture.input_modalities`; text-only gets none.
+    #[test]
+    fn vision_capability_follows_the_advertised_modalities() {
+        let vision = serde_json::json!({
+            "id": "m",
+            "architecture": { "input_modalities": ["text", "image"] }
+        });
+        let info = ModelInfo::from_list_entry(vision).expect("entry");
+        assert_eq!(info.capabilities, vec![ModelCapability::Vision]);
+
+        let text_only = serde_json::json!({
+            "id": "m",
+            "architecture": { "input_modalities": ["text"] }
+        });
+        let info = ModelInfo::from_list_entry(text_only).expect("entry");
+        assert!(info.capabilities.is_empty());
+    }
+
+    /// A window published only under `limit.context` — the least standardized
+    /// name — is still found, and yields to every established name above it.
+    #[test]
+    fn the_limit_context_path_is_found_last_in_preference() {
+        let only_limit = serde_json::json!({ "id": "m", "limit": { "context": 32768 } });
+        let info = ModelInfo::from_list_entry(only_limit).expect("entry");
+        assert_eq!(info.context_window, Some(32768));
+
+        let both = serde_json::json!({
+            "id": "m",
+            "max_model_len": 8192,
+            "limit": { "context": 32768 }
+        });
+        let info = ModelInfo::from_list_entry(both).expect("entry");
+        assert_eq!(info.context_window, Some(8192)); // preference order holds
+    }
+
+    /// The full shape a live Strata instance publishes: every window name at
+    /// once, an output ceiling, ownership, and vision — parsed together.
+    #[test]
+    fn the_full_strata_entry_parses_together() {
+        let entry = serde_json::json!({
+            "id": "qwen4-35b-a3b-ud-iq4_xs",
+            "owned_by": "strata",
+            "max_model_len": 131072,
+            "context_length": 131072,
+            "max_context_length": 131072,
+            "meta": { "n_ctx": 131072 },
+            "limit": { "output": 131064 },
+            "architecture": { "input_modalities": ["text", "image"] }
+        });
+        let info = ModelInfo::from_list_entry(entry).expect("entry");
+        assert_eq!(info.context_window, Some(131072));
+        assert_eq!(info.max_output_tokens, Some(131064));
+        assert_eq!(info.owned_by.as_deref(), Some("strata"));
+        assert_eq!(info.capabilities, vec![ModelCapability::Vision]);
+        assert!(info.raw.is_some());
+    }
 }
 
 /// Requested response format.
@@ -856,6 +942,62 @@ pub struct ModelInfo {
     pub raw: Option<serde_json::Value>,
 }
 
+/// Object paths a local server may publish its context window under, in
+/// preference order. Strata names the same number four ways at once, so the
+/// first positive integer found wins. `limit.context` sits last: it is the
+/// least standardized of the names, kept so servers that only publish it
+/// (ravyra has seen it in the wild) are still understood.
+const CONTEXT_WINDOW_PATHS: &[&[&str]] = &[
+    &["max_model_len"],
+    &["context_length"],
+    &["max_context_length"],
+    &["n_ctx"],
+    &["meta", "n_ctx"],
+    &["limit", "context"],
+];
+
+/// Object paths a local server may publish a per-response ceiling under.
+const MAX_OUTPUT_PATHS: &[&[&str]] = &[
+    &["max_output_tokens"],
+    &["limit", "output"],
+    &["meta", "llamaswap", "max_output_tokens"],
+];
+
+/// Follow a path of object keys, or `None` when any segment is absent.
+fn lookup<'a>(entry: &'a serde_json::Value, path: &[&str]) -> Option<&'a serde_json::Value> {
+    let mut node = entry;
+    for segment in path {
+        node = node.get(*segment)?;
+    }
+    Some(node)
+}
+
+/// First positive `u32` found at any of `paths`.
+///
+/// Zero is rejected rather than stored: a server reporting `0` means unknown
+/// or unbounded, and a gauge reading a zero-width window is worse than one
+/// with no window at all.
+fn first_positive_u32(entry: &serde_json::Value, paths: &[&[&str]]) -> Option<u32> {
+    paths.iter().find_map(|path| {
+        let value = lookup(entry, path)?.as_u64()?;
+        u32::try_from(value).ok().filter(|value| *value > 0)
+    })
+}
+
+/// Capabilities implied by what a listing entry advertises.
+fn capabilities_for(entry: &serde_json::Value) -> Vec<ModelCapability> {
+    let modalities =
+        lookup(entry, &["architecture", "input_modalities"]).and_then(|value| value.as_array());
+    let accepts_images = modalities
+        .map(|list| list.iter().any(|m| m.as_str() == Some("image")))
+        .unwrap_or(false);
+    if accepts_images {
+        vec![ModelCapability::Vision]
+    } else {
+        Vec::new()
+    }
+}
+
 impl ModelInfo {
     /// Construct from an entry in a `/models`-style `data` array.
     ///
@@ -877,9 +1019,9 @@ impl ModelInfo {
         Some(Self {
             id,
             display_name,
-            context_window: None,
-            max_output_tokens: None,
-            capabilities: Vec::new(),
+            context_window: first_positive_u32(&entry, CONTEXT_WINDOW_PATHS),
+            max_output_tokens: first_positive_u32(&entry, MAX_OUTPUT_PATHS),
+            capabilities: capabilities_for(&entry),
             owned_by,
             raw: Some(entry),
         })

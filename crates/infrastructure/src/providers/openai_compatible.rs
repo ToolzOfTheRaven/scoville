@@ -66,6 +66,15 @@ pub struct OpenAiCompatibleConfig {
     /// a server that rejects the field rather than ignoring it.
     #[serde(default = "default_true")]
     pub stream_usage: bool,
+    /// Context window to report for this provider when a request does not
+    /// declare one.
+    ///
+    /// A streaming call is hot: it must not block on a `/v1/models` lookup to
+    /// learn the window, so the number is configured here instead of fetched
+    /// per call. `ChatRequest::context_window` still wins when the harness
+    /// supplies one; this is the fallback for when it does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
 }
 
 fn default_true() -> bool {
@@ -83,6 +92,7 @@ redacted_debug!(OpenAiCompatibleConfig {
     skip_model_listing,
     max_redirects,
     stream_usage,
+    context_window,
 });
 
 impl OpenAiCompatibleConfig {
@@ -104,6 +114,7 @@ impl OpenAiCompatibleConfig {
             skip_model_listing: false,
             max_redirects: None,
             stream_usage: true,
+            context_window: None,
         }
     }
 
@@ -135,6 +146,18 @@ impl OpenAiCompatibleConfig {
     /// transports cannot reach it — setting it makes the budget the caller's.
     pub fn with_max_redirects(mut self, max: usize) -> Self {
         self.max_redirects = Some(max);
+        self
+    }
+
+    /// Report this context window for streamed calls when the request does not
+    /// declare one.
+    ///
+    /// A streaming call must not block on a `/v1/models` lookup to learn the
+    /// window, so the number is configured rather than fetched per call.
+    /// A request-supplied window still wins; this is the fallback for harnesses
+    /// that never call `ChatRequest::context_window`.
+    pub fn with_context_window(mut self, tokens: u32) -> Self {
+        self.context_window = Some(tokens);
         self
     }
 
@@ -545,7 +568,9 @@ impl InferenceProvider for OpenAiCompatibleProvider {
 
     #[cfg(feature = "streaming")]
     async fn chat_stream(&self, request: ChatRequest) -> Result<crate::streaming::EventStream> {
-        let context_window = request.context_window;
+        // Request-declared window wins; the configured one is the fallback so
+        // a harness that never called `context_window` still gets a gauge.
+        let context_window = request.context_window.or(self.config.context_window);
         let mut body = self.build_chat_body(&request)?;
         body["stream"] = serde_json::json!(true);
         if self.config.stream_usage {

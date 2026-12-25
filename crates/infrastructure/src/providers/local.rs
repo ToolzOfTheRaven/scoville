@@ -60,6 +60,13 @@ impl LocalBackend {
     }
 
     /// Port the backend listens on out of the box.
+    ///
+    /// Strata stays on 8090 even though a live instance may run on 8080 via
+    /// `--port 8080`: 8080 is llama.cpp's port, and `discover_local_backends`
+    /// health-checks one backend per default port — two backends sharing a
+    /// port would both report healthy when only one is running, which is a
+    /// worse bug than a wrong default. Users who launch Strata on 8080 set
+    /// the base URL explicitly.
     pub fn default_port(&self) -> u16 {
         match self {
             Self::LlamaCpp => 8080,
