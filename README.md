@@ -1,63 +1,71 @@
 <p align="center">
-  <img src="assets/logo.png" alt="Scoville" width="128" height="128">
+  <img src="assets/logo.png" alt="Scoville logo" width="128" height="128">
 </p>
 
 <h1 align="center">Scoville</h1>
 
 <p align="center">
-  <strong>One API. Any OpenAI-compatible backend. Minimal integration friction.</strong>
+  One Rust API for OpenAI-compatible local AI inference.
+</p>
+
+<p align="center">
+  <a href="https://crates.io/crates/scoville"><img src="https://img.shields.io/crates/v/scoville.svg" alt="crates.io"></a>
+  <a href="https://docs.rs/scoville"><img src="https://docs.rs/scoville/badge.svg" alt="docs.rs"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
 ---
 
-**Scoville** is a Rust library that gives your application one common interface for AI inference against local and remote OpenAI-compatible servers — built for harnesses, agents, desktop apps, and backend services that should not wire each server's quirks separately.
+**Scoville** is a Rust library that provides a single, typed interface for chat inference against OpenAI-compatible servers. It is designed for harnesses, agents, desktop apps, and backend services that need to integrate local or self-hosted model servers without coupling application code to provider-specific quirks.
 
-## Features
+It is a **library, not a CLI**: you register providers, send `ChatRequest`s, and consume normalized responses/events.
 
-- **Unified chat API** — send the same `ChatRequest` to any registered provider
-- **Reasoning / chain-of-thought** — ask for a model's thinking with one `Reasoning` knob and stream it separately via `StreamEvent::ReasoningDelta` (`reasoning_content` / `reasoning_effort` on OpenAI-compatible servers); providers without a reasoning knob ignore the request
-- **Built-in provider**
-  - **OpenAI-compatible** (llama.cpp, Strata, Ollama, LM Studio, vLLM, proxies)
-- **Honest degradation** — when a provider has to adapt a request, it says so through `ChatResponse::warnings()` instead of quietly doing something different from what was asked
-- **Harness snapshot** — one serializable snapshot containing providers, models, and auth states
-- **Cost estimation** — register rates with `Client::register_pricing` (the whole setup — a local server has no price to report), and `Client::estimate_cost` prices each response from them. Unregistered pair → `None`, never `$0`
-- **Context accounting** — `ContextGauge` takes the window your harness configured and the response's usage report. Nothing measured → `None`
-- **Auth primitives** — `auth_status`, `login`, `logout` where supported
-- **Provider metadata** — capabilities, auth hints, base URL, display name
-- **Typed errors** — configuration, auth, provider, HTTP, and unsupported-capability errors
-- **Rust-first design** — async traits, `serde`-friendly types, `reqwest` + `rustls` for built-in HTTP
+<p align="center">
+  <img src="assets/social-preview.png" alt="Scoville preview" width="900">
+</p>
 
-## Supported Providers
+## Highlights
 
-One built-in provider: **OpenAI-compatible** — any server exposing `/v1/chat/completions` (llama.cpp, Strata, Ollama, LM Studio, vLLM, proxies). Auth optional.
+- **Unified chat API** — send the same `ChatRequest` to any registered provider.
+- **OpenAI-compatible built-in provider** — works with llama.cpp, Ollama (OpenAI mode), LM Studio, vLLM, Strata, and compatible proxies.
+- **Streaming (SSE)** — normalized `StreamEvent`s for text, reasoning, tool calls, metadata, context usage, and completion.
+- **Reasoning / chain-of-thought** — request thinking with `Reasoning` and consume `ReasoningDelta` separately from answer text.
+- **Context-window accounting** — `Usage::input_tokens()` and `ContextGauge` compute how much of a known window a call occupies.
+- **Cost estimation** — register per-model pricing and estimate response cost honestly (`None` when pricing/tokens are missing).
+- **Auth primitives** — provider-agnostic `auth_status`, `login`, and `logout` where supported.
+- **Harness snapshot** — serializable snapshot of providers, models, and auth states for UI/diagnostics.
+- **Rust-first** — async traits, `serde`-friendly types, `BTreeMap`-based deterministic structures, `reqwest` + `rustls`.
+
+## Supported backends
+
+| Backend | Integration | Notes |
+|---|---|---|
+| OpenAI-compatible `/v1/chat/completions` | Built-in | llama.cpp, Strata, Ollama, LM Studio, vLLM, proxies |
+| Custom backend / SDK | `InferenceProvider` (+ optional `AuthProvider`) | Register your own adapter alongside built-ins |
 
 ## Installation
-
-Available on [crates.io](https://crates.io/crates/scoville). Run the following Cargo command in your project directory:
 
 ```bash
 cargo add scoville
 ```
 
-### Feature Flags
+### Feature flags
 
-All features below are implemented; the second column indicates whether a feature is enabled by default or must be opted into.
-
-| Feature | Enabled by default | Description |
-|---|---|---|
-| `native-providers` | Yes | Built-in HTTP provider (OpenAI-compatible). |
-| `streaming` | Opt-in | SSE streaming (`Client::chat_stream`, SSE decoder). |
-| `local` | Opt-in | Local backend profiles, health checks, readiness waiting, and localhost discovery (`LocalProfile`, `LocalBackend`, `discover_local_backends`). |
-| `full` | Opt-in | Enables everything (`native-providers`, `streaming`, `local`). |
+| Feature | Default | Description |
+|---|:---:|---|
+| `native-providers` | Yes | Built-in reqwest-based OpenAI-compatible provider. |
+| `streaming` | No | SSE streaming (`Client::chat_stream`, SSE decoder/utilities). |
+| `local` | No | Local backend profiles, health checks, readiness wait, discovery. |
+| `full` | No | Enables `native-providers`, `streaming`, and `local`. |
 
 ```toml
 [dependencies]
 scoville = { version = "0.1.9", features = ["full"] }
 ```
 
-> `scoville = "0.1"` matches any `0.1.x`; the pin above just names the version this README was written against.
+> `scoville = "0.1"` resolves to the latest compatible `0.1.x` release.
 
-## Quick Start
+## Quick start
 
 ```rust,no_run
 use scoville::{
@@ -70,7 +78,7 @@ use scoville::{
 async fn main() -> scoville::Result<()> {
     let mut client = Client::new();
 
-    // Local llama.cpp server (OpenAI-compatible)
+    // Local llama.cpp server (OpenAI-compatible).
     client.register_provider(OpenAiCompatibleProvider::new(
         OpenAiCompatibleConfig::llamacpp("http://localhost:8080/v1")
             .with_default_model("local-model"),
@@ -90,9 +98,17 @@ async fn main() -> scoville::Result<()> {
 }
 ```
 
-## Streaming (`streaming`)
+## Streaming
 
-Enable the `streaming` feature for SSE streaming from any OpenAI-compatible server. All providers emit the same [`StreamEvent`] enum: `ReasoningDelta`, `TextDelta`, `ToolCallDelta`, `Metadata`, `Done`, and `Error`.
+Enable the `streaming` feature to consume SSE responses as normalized events. Built-in providers emit the same `StreamEvent` vocabulary:
+
+- `TextDelta` — incremental answer text
+- `ReasoningDelta` — incremental chain-of-thought (when exposed)
+- `ToolCallDelta` — incremental tool call data
+- `Metadata` — raw provider metadata/usage chunks
+- `ContextUsage` — normalized usage for the call (and known context window)
+- `Done` — final `ChatResponse`
+- `Error` — stream/provider error
 
 ```rust,no_run
 use futures_util::StreamExt;
@@ -106,7 +122,9 @@ let mut stream = client
 while let Some(event) = stream.next().await {
     match event? {
         StreamEvent::TextDelta { delta } => print!("{delta}"),
-        StreamEvent::Done { response } => println!("\n[{}]", response.usage.total_tokens.unwrap_or(0)),
+        StreamEvent::Done { response } => {
+            println!("\n[tokens: {}]", response.usage.total_tokens.unwrap_or(0));
+        }
         StreamEvent::Error { message } => eprintln!("stream error: {message}"),
         _ => {}
     }
@@ -114,32 +132,77 @@ while let Some(event) = stream.next().await {
 # Ok(()) }
 ```
 
-### Reasoning / chain-of-thought
+The `streaming` module also exports `SseDecoder`, `SseEvent`, and `sse_events` for lower-level SSE handling.
 
-Reasoning-capable models think before they answer. Scoville models that as a first-class
-concept: attach a `Reasoning` request to ask for thinking, and the provider streams it as
-`ReasoningDelta` events *ahead of* the answer, then reports the accumulated thought on
-`ChatResponse::reasoning()`. Models without a reasoning knob simply ignore the request.
+## Context window / token usage
+
+Scoville does not guess model context windows (especially for local servers, the real window depends on your server configuration). Instead, it gives you honest building blocks:
+
+- `Usage` reports token buckets (`prompt_tokens`, cache read/write, completion, total).
+- `Usage::input_tokens()` returns the tokens occupying the context window for the call (prompt + cache read/write).
+- `ContextGauge` computes occupancy when **you** provide the known window.
+- `ChatRequest::context_window(...)` lets a harness declare the known window for a request.
+- During streaming, `StreamEvent::ContextUsage { usage, context_window }` reports per-call usage and includes the declared window when known.
+
+```rust,no_run
+use futures_util::StreamExt;
+use scoville::{Client, ContextGauge, StreamEvent, types::{ChatRequest, Message}};
+
+# async fn example(client: Client) -> scoville::Result<()> {
+let request = ChatRequest::new(vec![Message::user("Summarize this session.")])
+    .model("local-model")
+    .context_window(4096); // harness-configured window; never guessed
+
+let mut stream = client.chat_stream(Some("llamacpp"), request).await?;
+
+while let Some(event) = stream.next().await {
+    match event? {
+        StreamEvent::ContextUsage { usage, context_window } => {
+            let used = usage.input_tokens();
+            if let Some(window) = context_window {
+                if let Some(gauge) = ContextGauge::new(window, &usage) {
+                    println!(
+                        "context: {used}/{window} ({}% used, {} left)",
+                        (gauge.fraction() * 100.0) as u32,
+                        gauge.remaining()
+                    );
+                }
+            } else {
+                println!("context used: {used} tokens (window unknown)");
+            }
+        }
+        StreamEvent::Done { response } => {
+            // Final response also carries usage.
+            println!("done, total tokens: {:?}", response.usage.total_tokens);
+        }
+        _ => {}
+    }
+}
+# Ok(()) }
+```
+
+> Note: `ContextUsage` is per-call usage reported by the provider. Scoville does not maintain session state; your harness owns conversation history and policy (trim/summarize/retry).
+
+## Reasoning / chain-of-thought
+
+For models that expose reasoning, attach a `Reasoning` policy to the request. Scoville keeps reasoning separate from visible answer text.
 
 ```rust,no_run
 use futures_util::StreamExt;
 use scoville::{Client, Reasoning, StreamEvent, types::{ChatRequest, Message}};
 
 # async fn example(client: Client) -> scoville::Result<()> {
-let request = ChatRequest::new(vec![Message::user("Prove √2 is irrational.")])
-    // Effort levels map to `reasoning_effort` on OpenAI-compatible servers.
-    // Use `Reasoning::budget(n)` to set an explicit token budget.
-    .reasoning(Reasoning::high());
+let request = ChatRequest::new(vec![Message::user("Prove that sqrt(2) is irrational.")])
+    .reasoning(Reasoning::high()); // or Reasoning::budget(n)
 
 let mut stream = client.chat_stream(Some("llamacpp"), request).await?;
 while let Some(event) = stream.next().await {
     match event? {
-        // Chain-of-thought, rendered distinctly from the answer.
-        StreamEvent::ReasoningDelta { delta } => print!("\x1b[2m{delta}\x1b[0m"),
+        StreamEvent::ReasoningDelta { delta } => eprint!("{delta}"),
         StreamEvent::TextDelta { delta } => print!("{delta}"),
         StreamEvent::Done { response } => {
             if let Some(thought) = response.reasoning() {
-                eprintln!("\n[thought: {thought}]");
+                eprintln!("\n[reasoning chars: {}]", thought.len());
             }
         }
         _ => {}
@@ -148,17 +211,17 @@ while let Some(event) = stream.next().await {
 # Ok(()) }
 ```
 
-The `streaming` module also exports `SseDecoder`, `SseEvent`, and `sse_events` if you need to consume SSE streams directly.
+Providers that do not support a reasoning knob ignore the request.
 
-## Local Backends (`local`)
+## Local backends (`local` feature)
 
-Enable the `local` feature for ready-to-use profiles for llama.cpp, Strata, Ollama, LM Studio, and vLLM, plus health checks and discovery.
+The `local` feature provides profiles for common local OpenAI-compatible servers, health checks, readiness waiting, and discovery.
 
 ```rust,no_run
 use scoville::{
-    Client,
-    providers::{LocalBackend, LocalProfile, discover_local_ready},
+    providers::{discover_local_ready, LocalBackend, LocalProfile},
     types::{ChatRequest, Message},
+    Client,
 };
 use std::time::Duration;
 
@@ -174,19 +237,22 @@ let mut client = Client::new();
 client.register_local(profile)?;
 
 let response = client
-    .chat(Some("llamacpp"), ChatRequest::new(vec![Message::user("Hello")]))
+    .chat(
+        Some("llamacpp"),
+        ChatRequest::new(vec![Message::user("Hello")]),
+    )
     .await?;
 println!("{}", response.text());
 
-// Or discover which known local backends are currently healthy.
+// Discover currently healthy local backends.
 let ready = discover_local_ready().await;
 println!("ready local backends: {}", ready.len());
 # Ok(()) }
 ```
 
-## Auth & Login Flow
+## Auth & login flow
 
-Scoville exposes auth information in a provider-agnostic way so harnesses can render settings/login UI consistently. Servers that need an API key report how to supply one; servers that do not report `none`.
+Scoville exposes auth in a provider-agnostic way so harnesses can render consistent settings/login UI.
 
 ```rust,no_run
 use scoville::{Client, LoginOptions};
@@ -200,15 +266,11 @@ println!("{}", serde_json::to_string_pretty(&action)?);
 # Ok(()) }
 ```
 
-Possible login actions include:
-- `instruction` (e.g. set an environment variable or an `Authorization` header)
-- `device_code` (URL/code style login)
-- `external` (provider/SDK handles auth)
-- `none` (no login required)
+Possible login actions include `instruction`, `device_code`, `external`, and `none`.
 
-## Harness Snapshot
+## Harness snapshot
 
-For settings screens or diagnostics, Scoville can produce a single serializable snapshot.
+Use a snapshot for settings screens or diagnostics.
 
 ```rust,no_run
 # async fn example(client: scoville::Client) -> scoville::Result<()> {
@@ -226,21 +288,16 @@ The snapshot includes:
 
 ## Cost estimation
 
-`Client::estimate_cost` prices a response from rates you registered with
-`Client::register_pricing` — the whole setup, because a local server has no
-per-token price to report. Rates are USD per million tokens, cache rates and
-long-context tiers included where your registration carries them.
+Scoville does not guess prices. Register rates for a `(provider, model)` pair; then `estimate_cost` prices responses from reported usage. If pricing is missing or usage was not reported, it returns `None`.
 
 ```rust,no_run
 # async fn example(client: &mut scoville::Client) -> scoville::Result<()> {
 use scoville::ModelPricing;
 
-// Price a local model however you like — a proxy's negotiated rate, or the
-// electricity cost of your GPU. Registered rates are the only source.
 client.register_pricing(
     "llamacpp",
     "local-model",
-    ModelPricing::new(0.30, 3.75),
+    ModelPricing::new(0.30, 3.75), // USD per million input/output tokens
 );
 # Ok(()) }
 ```
@@ -254,29 +311,12 @@ let resp = client
     .await?;
 
 if let Some(cost) = client.estimate_cost(&resp) {
-    println!(
-        "input ${:.4}  output ${:.4}  cache read ${:.4}  total {cost}",
-        cost.input,
-        cost.output,
-        cost.cache_read,
-    );
+    println!("total {cost} (input ${:.4}, output ${:.4})", cost.input, cost.output);
 }
 # Ok(()) }
 ```
 
-`Client::resolve_pricing` reports the registered rates for a provider/model pair,
-so a UI can show what a call would cost before it spends anything. Cache buckets
-are carried when the provider reports them (`prompt_tokens_details.cached_tokens`);
-models with no registered pricing and tokenless responses yield `None`, never a
-guessed number. For offline math, `scoville::calculate_cost` works on any
-`ModelPricing` + `Usage` pair. Streaming asks for the final `usage` chunk, so a
-streamed call prices like any other; a server that rejects the field can opt out
-with `OpenAiCompatibleConfig::without_stream_usage`.
-
-### When there is no number
-
-`None` covers two different situations, and `Client::cost_gap` tells them apart —
-one is a registration gap worth filing, the other is a provider staying quiet:
+Use `cost_gap()` to distinguish an unpriced model from missing token usage:
 
 ```rust,no_run
 # fn report(client: &scoville::Client, resp: &scoville::ChatResponse) {
@@ -285,20 +325,17 @@ use scoville::CostGap;
 match client.estimate_cost(resp) {
     Some(cost) => println!("{cost}"),
     None => match client.cost_gap(resp) {
-        Some(CostGap::UnpricedModel { provider, model }) =>
-            println!("no price for {provider}/{model}"),
-        Some(CostGap::NoTokensReported) => println!("provider reported no tokens"),
+        Some(CostGap::UnpricedModel { provider, model }) => {
+            println!("no price registered for {provider}/{model}");
+        }
+        Some(CostGap::NoTokensReported) => println!("provider reported no token usage"),
         None => {}
     },
 }
 # }
 ```
 
-### Running total
-
-`UsageCost` adds bucket by bucket, and `CostLedger` keeps a session sum beside
-the count of calls it could *not* price — a total that quietly skips half a
-session is worse than no total:
+For running totals:
 
 ```rust,no_run
 # fn session(client: &scoville::Client, responses: &[scoville::ChatResponse]) -> String {
@@ -308,37 +345,18 @@ let mut ledger = CostLedger::default();
 for resp in responses {
     ledger.record(client.estimate_cost(resp));
 }
-format!("${:.4} over {} calls ({} unpriced)", ledger.total(), ledger.priced_calls(), ledger.unpriced_calls())
+format!(
+    "${:.4} over {} priced calls ({} unpriced)",
+    ledger.total(),
+    ledger.priced_calls(),
+    ledger.unpriced_calls()
+)
 # }
 ```
 
-### Context window
+## Custom provider / SDK adapter
 
-Scoville ships no table of context windows, and it should not: a local server's
-window is whatever you configured it to be. `ContextGauge` takes that window
-from you and the response's usage report, and answers how full the conversation
-is:
-
-```rust,no_run
-# fn between_turns(window: u32, resp: &scoville::ChatResponse) -> Option<String> {
-use scoville::types::ContextGauge;
-let gauge = ContextGauge::new(window, &resp.usage)?;
-if !gauge.fits(4_000) {
-    return Some(format!("{}% full, {} left", (gauge.fraction() * 100.0) as u32, gauge.remaining()));
-}
-None
-# }
-```
-
-`used` is the whole prompt the provider read, cache hits included (`Usage::input_tokens`
-adds the buckets back). The reply is not counted yet; `room_for(reserve)` holds space
-back for the answer you want. Degradation matches the cost side: `None` for a zero
-window or a silent usage report, and overshooting clamps to 100%. `list_models` passes
-listings through untouched — a model without a declared window keeps it blank.
-
-## Custom Provider / SDK Adapter
-
-Implement `InferenceProvider` (and optionally `AuthProvider`) to integrate any backend or official SDK, then register it like any built-in provider.
+Implement `InferenceProvider` (and optionally `AuthProvider`) to integrate any backend or SDK.
 
 ```rust
 use async_trait::async_trait;
@@ -389,99 +407,63 @@ impl InferenceProvider for MyProvider {
     }
 }
 
-// Register it like any built-in provider:
 let mut client = Client::new();
 client.register_provider(MyProvider);
 ```
 
 ## Architecture
 
-This repository is a small Cargo workspace. The published crate is **`scoville`**
-(`crates/api`), which re-exports a stable facade over internal layers:
+Scoville is a small Cargo workspace. The published crate is **`scoville`** (`crates/api`), a stable facade over internal layers:
 
-- `crates/domain` (`scoville-domain`) — value objects, ports (`InferenceProvider`, `AuthProvider`), and pure rules (cost/context/error)
-- `crates/application` (`scoville-application`) — use cases/orchestration (`Client` registry, routing, snapshot, cost resolution)
-- `crates/infrastructure` (`scoville-infrastructure`) — adapters (OpenAI-compatible HTTP provider, SSE, local profiles/discovery)
-- `crates/api` (`scoville`) — public facade and backward-compatible module paths (`types`, `provider`, `providers`, `streaming`, `client`, `error`)
+```text
+crates/api             -> public facade (`scoville`)
+crates/application     -> client/registry/use-case orchestration
+crates/domain          -> pure types, ports, errors, cost/context rules
+crates/infrastructure  -> HTTP/SSE/local adapters (OpenAI-compatible, local profiles)
+```
 
-This keeps the core API stable while allowing provider-specific implementations (including SDK-based adapters) to evolve independently.
-
-## Design Notes
-
-- **HTTP-first built-ins:** the built-in provider uses a direct HTTP API for predictable behavior and low dependency overhead.
-- **Provider-specific passthrough:** use `ChatRequest.extra` for backend-specific fields when needed.
-- **Streaming:** SSE streaming is implemented for the built-in HTTP provider (`streaming` feature) and unified through `StreamEvent`; custom providers can implement `InferenceProvider::chat_stream`.
+Design principles:
+- **Ports at the domain boundary** (`InferenceProvider`, `AuthProvider`).
+- **Honest degradation** — unsupported capabilities return `Unsupported`; unknown cost/window is `None`, not a guess.
+- **Deterministic public data** — `BTreeMap`, explicit serde behavior, preserved raw payloads where useful.
+- **No runtime ownership** — the library uses async traits; the consumer owns the Tokio runtime.
 
 ## Development
 
-### Run tests
-
 ```bash
+cargo fmt --check
+cargo clippy --all-features --all-targets
 cargo test                 # default features
-cargo test --all-features  # streaming and local integration tests
+cargo test --all-features  # includes README doctests + feature-gated tests
 ```
 
-### Format
-
-```bash
-cargo fmt
-```
-
-### Run the example
+Run the example:
 
 ```bash
 cargo run --example basic
 ```
 
-## Project Status
+## Project status
 
-Scoville keeps a small, practical core: unified chat + streaming, a provider
-registry, local backend profiles, and the OpenAI-compatible adapter. Contributions
-and SDK adapters are welcome.
+Scoville intentionally keeps a small core: unified chat, streaming, provider registry, local backend profiles, and an OpenAI-compatible adapter. The API may evolve between `0.x` releases.
 
 ## Disclaimer
 
-**Experimental, independent, and at your own risk.** Scoville is not an official
-product of, and is not affiliated with, endorsed by, or certified by any company
-or project mentioned here — including OpenAI, Meta, Mistral, and the projects
-behind llama.cpp, Ollama, LM Studio, and vLLM. Brand names belong to their owners
-and appear for identification only.
+**Experimental, independent, and at your own risk.** Scoville is not an official product of, and is not affiliated with, endorsed by, or certified by any company or project mentioned here (including OpenAI, Meta, Mistral, and the projects behind llama.cpp, Ollama, LM Studio, and vLLM). Brand names belong to their owners.
 
-It is provided **"as is", without warranty of any kind** — see the
-[LICENSE](LICENSE) for the full MIT terms. No guarantee that anything works,
-works correctly, or keeps working — the API may break between any two versions,
-including patches. I am not liable for any damages, losses, or claims arising
-from its use, of any kind, in contract, tort, or otherwise; you assume the whole
-of any resulting cost, damage, or loss.
+Provided **"as is"**, without warranty of any kind. See [LICENSE](LICENSE) for full MIT terms.
 
-Scoville is a client library: it forwards requests to servers you point it at
-and returns whatever they return.
+- **Model output may be wrong or unsafe** — verify important output.
+- **You are responsible for compliance** — provider terms, data handling, quotas, costs, and applicable laws.
+- **Keys and endpoints are your responsibility** — do not commit or leak secrets.
+- **Local health checks are reachability checks**, not trust or safety guarantees.
 
-- **Model output is not accurate, safe, or appropriate by default** — models
-  hallucinate and produce confidently wrong answers; verify anything important
-  against a primary source. It is not medical, legal, financial, or any other
-  professional advice.
-- **You own your compliance** — the terms of service, rate limits, and
-  data-handling rules of every server you connect to, and the laws where you
-  run this. API keys you configure are yours to protect: do not commit, log, or
-  forward them.
-- **Local backends are unverified** — profiles for llama.cpp, Strata, Ollama,
-  LM Studio, and vLLM probe services you run yourself; health checks confirm
-  reachability, not trustworthiness. Requests you send may be billed — costs
-  and quotas are yours.
-
-Do not use Scoville in high-risk contexts — medical diagnosis, legal
-determinations, financial or employment decisions, critical infrastructure —
-without independent human review and appropriate safeguards.
+Do not use Scoville for high-risk decisions without independent human review and appropriate safeguards.
 
 ## License
 
-Licensed under the MIT License. See [LICENSE](LICENSE) for details.
+MIT License. See [LICENSE](LICENSE).
 
 ```text
 Copyright (c) 2026 0xRavenBlack
 ```
-
-Unless required by applicable law or agreed to in writing, software distributed
-under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
-CONDITIONS OF ANY KIND.
